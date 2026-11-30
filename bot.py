@@ -410,7 +410,8 @@ def init_db():
         """
     )
     cur.execute("PRAGMA table_info(mijoz_tolovlar)")
-    if "izoh" not in {r[1] for r in cur.fetchall()}:
+    _mt_cols = {r[1] for r in cur.fetchall()}
+    if _mt_cols and "izoh" not in _mt_cols:
         cur.execute("ALTER TABLE mijoz_tolovlar ADD COLUMN izoh TEXT")
     cur.execute("PRAGMA table_info(pending_group_orders)")
     pending_columns = {row[1] for row in cur.fetchall()}
@@ -559,6 +560,9 @@ def init_db():
         )
         """
     )
+    cur.execute("PRAGMA table_info(mijoz_tolovlar)")
+    if "izoh" not in {r[1] for r in cur.fetchall()}:
+        cur.execute("ALTER TABLE mijoz_tolovlar ADD COLUMN izoh TEXT")
     cur.execute("SELECT value FROM settings WHERE key = 'aksessuar_seeded'")
     if cur.fetchone() is None:
         cur.execute("INSERT OR IGNORE INTO narxlar (turi, model, item, rate) VALUES ('aksessuar', '', 'truba', 5)")
@@ -2406,7 +2410,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-11-30 (64) | /yozilmagan: tuzatishga yuborilganlar ham, raqam faqat 2 oy ichida"
+BOT_VERSION = "2026-11-30 (65) | /ai: oxirgi xato sababi va /ai test"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -7931,6 +7935,13 @@ def ai_record_usage(input_tokens=0, output_tokens=0, error=False):
     set_setting("ai_stats", json.dumps(stats))
 
 
+def ai_note_error(text):
+    try:
+        set_setting("ai_last_error", datetime.now(TASHKENT_TZ).strftime("%d.%m %H:%M") + " — " + text)
+    except Exception:
+        pass
+
+
 async def ai_call(system_prompt, user_text):
     """Claude API ga so'rov. Qaytaradi: javob matni yoki None (xato bo'lsa)."""
     import httpx
@@ -7952,6 +7963,7 @@ async def ai_call(system_prompt, user_text):
         if resp.status_code != 200:
             logger.warning("AI so'rovi xato: %s %s", resp.status_code, resp.text[:300])
             ai_record_usage(error=True)
+            ai_note_error(f"HTTP {resp.status_code}: {resp.text[:300]}")
             return None
         data = resp.json()
         usage = data.get("usage") or {}
@@ -7960,6 +7972,7 @@ async def ai_call(system_prompt, user_text):
     except Exception as e:  # tarmoq xatosi va h.k. - bot ishlashda davom etadi
         logger.warning("AI so'rovi bajarilmadi: %s", e)
         ai_record_usage(error=True)
+        ai_note_error(f"{type(e).__name__}: {str(e)[:200]}")
         return None
 
 
@@ -9550,6 +9563,19 @@ async def ai_buyruq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = [a.lower() for a in context.args]
     if args and args[0] in ("ha", "yoq", "yo'q"):
         set_setting("ai_yoqilgan", "ha" if args[0] == "ha" else "yoq")
+    if args and args[0] == "test":
+        await update.message.reply_text("🧪 AI sinab ko'rilmoqda...")
+        catalog = ai_catalog()
+        raw = await ai_call(ai_system_prompt(catalog), "Yangi zakaz\nAnta mini Kravat 1ta ozi\nMuddat; 7-Dekabr")
+        if raw is None:
+            await update.message.reply_text("❌ AI javob bermadi.\nSabab: " + (get_setting("ai_last_error") or "noma'lum"))
+        else:
+            parsed = ai_extract_json(raw)
+            await update.message.reply_text(
+                ("✅ AI ishlayapti.\n\n" if parsed is not None else "⚠️ AI javob berdi, lekin JSON emas:\n\n")
+                + raw[:800]
+            )
+        return
     try:
         stats = json.loads(get_setting("ai_stats") or "{}")
     except ValueError:
@@ -9563,7 +9589,10 @@ async def ai_buyruq(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("")
         lines.append(f"{stats.get('since', '?')} dan beri: {stats.get('calls', 0)} ta so'rov, xato: {stats.get('err', 0)}")
         lines.append(f"Taxminiy xarajat: ${cost:.3f}")
-    lines += ["", "O'chirish: /ai yoq   ·   Yoqish: /ai ha"]
+    last = get_setting("ai_last_error")
+    if last:
+        lines += ["", f"⚠️ Oxirgi xato: {last}"]
+    lines += ["", "Sinash: /ai test", "O'chirish: /ai yoq   ·   Yoqish: /ai ha"]
     await update.message.reply_text("\n".join(lines))
 
 
