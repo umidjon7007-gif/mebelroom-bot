@@ -30,6 +30,7 @@ o'zgartira olmaydi. Agar OWNER_ID sozlanmagan bo'lsa, cheklov ishlamaydi
 """
 
 import logging
+import asyncio
 import json
 import os
 import re
@@ -2405,7 +2406,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-11-28 (62) | do'kon hisobi: to'lov oldim / qarzni to'g'irlash / hisob teng"
+BOT_VERSION = "2026-11-30 (63) | AI qayta urinadi; oy nomlari xatoga chidamli"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -7633,9 +7634,40 @@ def parse_external_number_from_text(text: str):
     return None
 
 
+MONTH_STOPWORDS = {"marta", "martaba", "may", "mayda", "mayin"}  # oy nomiga o'xshash oddiy so'zlar
+
+
+def month_from_word(word):
+    """Oy nomini xatolarga chidamli taniydi: 'dekabir' -> 12, 'noyabir' -> 11. Topilmasa None."""
+    w = (word or "").lower().strip("ʻʼ'.,")
+    if w in MONTH_NAMES:
+        return MONTH_NAMES[w]
+    if w in MONTH_STOPWORDS or len(w) < 3:
+        return None
+    if w.startswith("iyun"):
+        return 6
+    if w.startswith("iyul"):
+        return 7
+    prefixes = {"yan": 1, "fev": 2, "mart": 3, "apr": 4, "avg": 8, "sen": 9, "okt": 10, "noy": 11, "dek": 12}
+    for pre, num in prefixes.items():
+        if w.startswith(pre) and len(w) <= len(pre) + 7:
+            return num
+    return None
+
+
 def parse_deadline_from_text(text: str):
     """Matndan 'Muddat: 21-22 avgust', '29-Avgust', '5 avgust' kabi sanalarni topadi.
+    Avval 'Muddat'/'Mudati' qatoridan qidiradi. Oy nomidagi kichik xatolarni ('dekabir') ham taniydi.
     Qaytaradi: (day, month_num, deadline_display) yoki None."""
+    for line in text.splitlines():
+        if re.match(r"\s*mudd?ati?\b", line.lower()):
+            found = _parse_deadline_plain(line)
+            if found:
+                return found
+    return _parse_deadline_plain(text)
+
+
+def _parse_deadline_plain(text: str):
     lowered = text.lower()
 
     # 1) Oraliq: "21-22 avgust" - oxirgi kunni muddat deb olamiz.
@@ -7643,24 +7675,27 @@ def parse_deadline_from_text(text: str):
     if m:
         day = int(m.group(2))
         month_word = m.group(3)
-        if month_word in MONTH_NAMES:
-            return day, MONTH_NAMES[month_word], f"{day} {month_word}"
+        num = month_from_word(month_word)
+        if num and 1 <= day <= 31:
+            return day, num, f"{day} {UZ_MONTH_BY_NUM.get(num, month_word)}"
 
     # 2) Chiziqcha bilan qo'shilgan: "29-Avgust"
     m = re.search(r"(\d{1,2})\s*[-–]\s*([a-zʻʼ']+)", lowered)
     if m:
         day = int(m.group(1))
         month_word = m.group(2)
-        if month_word in MONTH_NAMES:
-            return day, MONTH_NAMES[month_word], f"{day} {month_word}"
+        num = month_from_word(month_word)
+        if num and 1 <= day <= 31:
+            return day, num, f"{day} {UZ_MONTH_BY_NUM.get(num, month_word)}"
 
     # 3) Oddiy bo'shliq bilan: "5 avgust"
     m = re.search(r"(\d{1,2})\s+([a-zʻʼ']+)", lowered)
     if m:
         day = int(m.group(1))
         month_word = m.group(2)
-        if month_word in MONTH_NAMES:
-            return day, MONTH_NAMES[month_word], f"{day} {month_word}"
+        num = month_from_word(month_word)
+        if num and 1 <= day <= 31:
+            return day, num, f"{day} {UZ_MONTH_BY_NUM.get(num, month_word)}"
 
     return None
 
@@ -8026,8 +8061,14 @@ async def ai_parse_group_text(text):
     catalog = ai_catalog()
     if not catalog:
         return None
-    raw = await ai_call(ai_system_prompt(catalog), text)
-    parsed = ai_extract_json(raw)
+    parsed = None
+    for attempt in range(2):  # xato yoki tushunarsiz javob bo'lsa - bir marta qayta urinadi
+        raw = await ai_call(ai_system_prompt(catalog), text)
+        parsed = ai_extract_json(raw)
+        if parsed is not None:
+            break
+        if attempt == 0:
+            await asyncio.sleep(3)
     if parsed is None:
         return None
     norm = ai_normalize(parsed, catalog)
