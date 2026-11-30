@@ -2410,7 +2410,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-11-30 (65) | /ai: oxirgi xato sababi va /ai test"
+BOT_VERSION = "2026-11-30 (66) | 🔍 kunlik nazoratchi, AI qayta o'qish"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -8216,11 +8216,95 @@ def pending_card(pid):
     buttons.append(InlineKeyboardButton("✏️ Tuzatish", callback_data=f"gord:{pid}:edit"))
     if not deadline:
         lines.append("\n⚠️ Muddat topilmadi - '✏️ Tuzatish' orqali qo'lda kiriting.")
-    return "\n".join(lines), InlineKeyboardMarkup([
-        buttons,
-        [InlineKeyboardButton("✍️ Qo'lda yozdim", callback_data=f"gord:{pid}:qolda")],
-        [InlineKeyboardButton("❌ Kerak emas", callback_data=f"gord:{pid}:no")],
-    ])
+    dup = pending_duplicate_note(pid)
+    if dup:
+        lines.append("\n" + dup)
+    rows = [buttons]
+    if ai_enabled() and (not ai_json or savol or not deadline):
+        rows.append([InlineKeyboardButton("🤖 AI qayta o'qisin", callback_data=f"gord:{pid}:ai")])
+    rows.append([InlineKeyboardButton("✍️ Qo'lda yozdim", callback_data=f"gord:{pid}:qolda")])
+    rows.append([InlineKeyboardButton("❌ Kerak emas", callback_data=f"gord:{pid}:no")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def _norm_order_text(t):
+    t = (t or "").lower()
+    t = re.sub(r"^\s*№?\s*\d+\s*[).:-]?", "", t)
+    t = re.sub(r"[^a-zа-я0-9ʻʼ']+", " ", t)
+    return " ".join(t.split())
+
+
+def pending_duplicate_note(pid):
+    """Shu matn oldin ham kelib, yozilgan bo'lsa - ogohlantirish matni."""
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT raw_text, created_at FROM pending_group_orders WHERE id = ?", (pid,))
+        r = cur.fetchone()
+        if not r or not r[0]:
+            conn.close()
+            return None
+        me = _norm_order_text(r[0])
+        since = (date.today() - timedelta(days=14)).isoformat()
+        cur.execute(
+            "SELECT id, raw_text, substr(created_at, 1, 10), tashqi_raqam FROM pending_group_orders "
+            "WHERE id != ? AND status IN ('tasdiqlandi', 'yozilgan') AND substr(created_at, 1, 10) >= ? ORDER BY id DESC",
+            (pid, since),
+        )
+        for oid, raw, d, raq in cur.fetchall():
+            other = _norm_order_text(raw)
+            if me and other and (me == other or (len(me) > 20 and (me in other or other in me))):
+                conn.close()
+                p = d.split("-")
+                dd = f"{p[2]}.{p[1]}" if len(p) == 3 else d
+                return (f"♻️ Bu xabar {dd} da ham kelgan va o'shanda yozilgan"
+                        + (f" (№{raq})" if raq else "") + ". Takror bo'lsa — '✍️ Qo'lda yozdim' bosing.")
+        conn.close()
+    except Exception as e:
+        logger.warning("Takror tekshiruvi xato: %s", e)
+    return None
+
+
+async def ai_reread_pending(pid):
+    """Chala kartani AI'ga qayta o'qitadi. True - yangilandi."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT raw_text, tashqi_raqam FROM pending_group_orders WHERE id = ?", (pid,))
+    r = cur.fetchone()
+    conn.close()
+    if not r or not r[0] or not ai_enabled():
+        return False
+    parsed = await ai_parse_group_text(r[0])
+    if not parsed or parsed.get("not_order"):
+        return False
+    deadline = deadline_display = None
+    if parsed.get("kun") and parsed.get("oy"):
+        deadline = compute_deadline(parsed["kun"], parsed["oy"])
+        if deadline is not None:
+            deadline_display = f"{parsed['kun']} {UZ_MONTH_BY_NUM.get(parsed['oy'], '')}".strip()
+    entries = parsed["entries"]
+    conn = get_conn()
+    conn.execute(
+        "UPDATE pending_group_orders SET model = ?, entries_json = ?, deadline = ?, deadline_display = ?, "
+        "tashqi_raqam = COALESCE(?, tashqi_raqam), izoh = ?, dastavka = ?, ai_json = ?, savol = ?, aksessuar_json = ? "
+        "WHERE id = ?",
+        (
+            entries[0][0] if entries else None,
+            json.dumps([[it, am, mt, m] for m, it, am, mt in entries]),
+            deadline.isoformat() if deadline else None,
+            deadline_display,
+            parsed.get("raqam"),
+            parsed.get("izoh"),
+            1 if parsed.get("dastavka") else 0,
+            parsed.get("ai_json"),
+            "; ".join(parsed.get("problems") or []) or None,
+            json.dumps(parsed.get("aksessuar") or {}),
+            pid,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return True
 
 
 async def set_group_reaction(context, chat_id, message_id, emoji):
@@ -8383,6 +8467,19 @@ async def gord_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         await query.edit_message_text(query.message.text + "\n\n❌ Kerak emas deb belgilandi.")
         await set_group_reaction(context, source_chat_id, source_message_id, None)
+        return
+
+    if action == "ai":
+        conn.close()
+        await query.answer("🤖 AI qayta o'qiyapti...")
+        ok = await ai_reread_pending(pending_id)
+        text, kb = pending_card(pending_id)
+        if not ok:
+            text += "\n\n⚠️ AI qayta o'qiy olmadi (/ai da sababini ko'ring)."
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except BadRequest:
+            pass
         return
 
     if action == "qolda":
@@ -9545,15 +9642,144 @@ async def gold_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(chat_id=query.message.chat_id, text=text, reply_markup=kb)
 
 
-async def job_yozilmagan_eslatma(context: ContextTypes.DEFAULT_TYPE):
-    if OWNER_ID is None:
-        return
+async def build_nazorat():
+    """Kechki nazorat: chala kartalarni AI qayta o'qiydi, keyin muammolar ro'yxati."""
+    today = datetime.now(TASHKENT_TZ).date()
     close_already_written_pendings()
     fresh, _ = unwritten_pendings()
-    if not fresh:
+    reread = 0
+    if ai_enabled():
+        conn = get_conn()
+        cur = conn.cursor()
+        todo = []
+        for pid in fresh[:10]:
+            cur.execute("SELECT ai_json, savol, deadline FROM pending_group_orders WHERE id = ?", (pid,))
+            r = cur.fetchone()
+            if r and (not r[0] or r[1] or not r[2]):
+                todo.append(pid)
+        conn.close()
+        for pid in todo:
+            try:
+                if await ai_reread_pending(pid):
+                    reread += 1
+            except Exception as e:
+                logger.warning("AI qayta o'qish xato (%s): %s", pid, e)
+        close_already_written_pendings()
+        fresh, _ = unwritten_pendings()
+
+    lines = [f"🔍 Kunlik nazorat ({today:%d.%m})"]
+    problems = 0
+
+    conn = get_conn()
+    cur = conn.cursor()
+    if fresh:
+        problems += 1
+        lines += ["", f"📋 Botga yozilmagan zakazlar: {len(fresh)} ta" + (f" (🤖 {reread} tasini AI qayta o'qidi)" if reread else "")]
+        for pid in fresh[:10]:
+            cur.execute(
+                "SELECT entries_json, model, deadline_display, tashqi_raqam, savol FROM pending_group_orders WHERE id = ?",
+                (pid,),
+            )
+            ej, model, dd, raq, savol = cur.fetchone()
+            what = ", ".join(describe_entry(*e) for e in pending_entries(model, ej)) or "tarkib topilmadi"
+            mark = "♻️ takror? " if pending_duplicate_note(pid) else ("❓ " if savol else "")
+            lines.append(f"   {mark}{'№' + raq + ' ' if raq else ''}{what} — {dd or 'muddat yo`q'}")
+        lines.append("   (kartalar quyida)")
+
+    cur.execute("SELECT model, item, quantity FROM products WHERE quantity < 0 ORDER BY quantity")
+    neg = cur.fetchall()
+    cur.execute("SELECT model, item, kutilgan, haqiqiy FROM sanoq WHERE status = 'farq'")
+    farq = cur.fetchall()
+    since7 = (today - timedelta(days=7)).isoformat()
+    cur.execute(
+        "SELECT t.guruh_id, t.expected_value, (SELECT tashqi_raqam FROM orders o WHERE o.guruh_id = t.guruh_id LIMIT 1) "
+        "FROM mijoz_tolovlar t WHERE t.guruh_id > 0 AND t.received_amount = 0 AND t.expected_value > 0 AND t.created_at >= ?",
+        (since7,),
+    )
+    unpaid = cur.fetchall()
+    cur.execute(
+        "SELECT COUNT(DISTINCT guruh_id) FROM orders WHERE status = 'bajarildi' AND substr(bajarildi_at, 1, 10) = ?",
+        (today.isoformat(),),
+    )
+    done_today = cur.fetchone()[0]
+    kassa_old = []
+    for w in kassa_workers(cur):
+        bal = kassa_balance(cur, w)
+        if not any(bal.values()):
+            continue
+        days = kassa_oldest_days(cur, w)
+        if days is not None and days >= 3:
+            kassa_old.append(f"   {w} — {kassa_balance_text(bal)} ({days} kundan beri)")
+    conn.close()
+
+    overdue, yolda = [], []
+    for g in fetch_pending_order_groups():
+        label = order_label(g["guruh_id"], g.get("tashqi_raqam"))
+        if g.get("chiqdi_at"):
+            try:
+                shipped = datetime.fromisoformat(g["chiqdi_at"])
+                if shipped.tzinfo is None:
+                    shipped = shipped.replace(tzinfo=TASHKENT_TZ)
+                days = (datetime.now(TASHKENT_TZ) - shipped).days
+            except ValueError:
+                days = 0
+            if days >= 3:
+                yolda.append(f"   {label} — {days} kundan beri")
+            continue
+        try:
+            dl = date.fromisoformat(g["deadline"][:10])
+        except (TypeError, ValueError):
+            continue
+        if dl < today:
+            overdue.append(f"   {label} — {g['deadline_display']} ({(today - dl).days} kun o'tgan)")
+
+    if overdue:
+        problems += 1
+        lines += ["", f"⏰ Muddati o'tgan, topshirilmagan ({len(overdue)} ta):"] + overdue[:10]
+    if yolda:
+        problems += 1
+        lines += ["", f"🚚 3 kundan ko'p yo'lda ({len(yolda)} ta):"] + yolda[:10]
+    if unpaid:
+        problems += 1
+        lines += ["", f"💵 Oxirgi 7 kunda pul olinmay topshirilgan ({len(unpaid)} ta):"]
+        lines += [f"   {order_label(g, t)} — {format_money(e, 'usd')}" for g, e, t in unpaid[:10]]
+    if kassa_old:
+        problems += 1
+        lines += ["", "💰 Ishchida uzoq turgan mijoz puli:"] + kassa_old
+    if farq:
+        problems += 1
+        lines += ["", "🔢 Sanoqda hal qilinmagan farq:"]
+        lines += [f"   {m} {i}: botda {k}, omborda {h}" for m, i, k, h in farq[:10]]
+    if neg:
+        problems += 1
+        lines += ["", f"📦 Minusda qolgan detallar ({len(neg)} ta):", "   " + ", ".join(f"{m} {i} {q}" for m, i, q in neg[:15])]
+    lines += ["", f"✅ Bugun topshirilgan buyurtmalar: {done_today} ta"]
+    if not problems:
+        lines += ["", "👍 Bugun hammasi joyida."]
+    return "\n".join(lines), bool(fresh)
+
+
+async def send_nazorat(context, chat_id):
+    text, has_fresh = await build_nazorat()
+    for chunk_start in range(0, len(text), 3800):
+        await context.bot.send_message(chat_id=chat_id, text=text[chunk_start:chunk_start + 3800])
+    if has_fresh:
+        await send_unwritten_list(context, chat_id, quiet_if_empty=True)
+
+
+async def job_yozilmagan_eslatma(context: ContextTypes.DEFAULT_TYPE):
+    """Har kuni 18:00 - kunlik nazorat (yozilmagan zakazlar AI qayta o'qib, muammolar ro'yxati)."""
+    if OWNER_ID is None:
         return
-    await context.bot.send_message(chat_id=OWNER_ID, text=f"⚠️ Eslatma: {len(fresh)} ta zakaz hali botga yozilmagan.")
-    await send_unwritten_list(context, OWNER_ID, quiet_if_empty=True)
+    await send_nazorat(context, OWNER_ID)
+
+
+async def nazorat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await deny_access(update)
+        return
+    await update.message.reply_text("🔍 Tekshiryapman...")
+    await send_nazorat(context, update.effective_user.id)
 
 
 async def ai_buyruq(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -13528,6 +13754,7 @@ def main():
     app.add_handler(CommandHandler("aksessuarochir", aksessuarochir))
     app.add_handler(CommandHandler("aksessuarqoshish", aksessuarqoshish))
     app.add_handler(CommandHandler("aiqoida", aiqoida))
+    app.add_handler(CommandHandler("nazorat", nazorat_cmd))
     app.add_handler(CommandHandler("aiqoidaochir", aiqoidaochir))
     app.add_handler(CallbackQueryHandler(zk_callback, pattern=r"^zk:"))
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['qoldiq']}$"), qoldiq))
