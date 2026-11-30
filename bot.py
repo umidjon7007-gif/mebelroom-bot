@@ -2406,7 +2406,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-11-30 (63) | AI qayta urinadi; oy nomlari xatoga chidamli"
+BOT_VERSION = "2026-11-30 (64) | /yozilmagan: tuzatishga yuborilganlar ham, raqam faqat 2 oy ichida"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -8120,9 +8120,11 @@ def pending_entries(model, entries_json):
 def existing_order_by_number(cur, raqam):
     if not raqam:
         return None
+    since = (date.today() - timedelta(days=60)).isoformat()
     cur.execute(
-        "SELECT guruh_id, status FROM orders WHERE tashqi_raqam = ? AND status != 'bekor qilindi' LIMIT 1",
-        (raqam,),
+        "SELECT guruh_id, status FROM orders WHERE tashqi_raqam = ? AND status != 'bekor qilindi' "
+        "AND substr(created_at, 1, 10) >= ? ORDER BY id DESC LIMIT 1",
+        (raqam, since),
     )
     return cur.fetchone()
 
@@ -8355,7 +8357,7 @@ async def gord_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not tashqi_raqam and raw_text:
         tashqi_raqam = parse_external_number_from_text(raw_text)
 
-    if status != "kutilmoqda":
+    if status not in ("kutilmoqda", "tahrirga yuborildi"):
         conn.close()
         await query.answer()
         await query.edit_message_text(query.message.text + "\n\n(Bu allaqachon ko'rib chiqilgan)")
@@ -9424,7 +9426,7 @@ def close_already_written_pendings():
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, raw_text, tashqi_raqam FROM pending_group_orders WHERE status = 'kutilmoqda'"
+        "SELECT id, raw_text, tashqi_raqam FROM pending_group_orders WHERE status IN ('kutilmoqda', 'tahrirga yuborildi')"
     )
     closed = 0
     for pid, raw_text, raqam in cur.fetchall():
@@ -9444,7 +9446,7 @@ def unwritten_pendings():
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, deadline, created_at FROM pending_group_orders WHERE status = 'kutilmoqda' ORDER BY id"
+        "SELECT id, deadline, created_at FROM pending_group_orders WHERE status IN ('kutilmoqda', 'tahrirga yuborildi') ORDER BY id"
     )
     fresh, old = [], []
     for pid, deadline, created_at in cur.fetchall():
