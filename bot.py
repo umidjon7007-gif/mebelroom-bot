@@ -2410,7 +2410,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-11-30 (66) | 🔍 kunlik nazoratchi, AI qayta o'qish"
+BOT_VERSION = "2026-12-01 (67) | ishchi pulni buyurtma bo'yicha beradi"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -10792,21 +10792,23 @@ async def kassa(update: Update, context: ContextTypes.DEFAULT_TYPE):
         summary = kassa_summary_lines(cur)
         lines += summary if summary else ["   Hech kimda pul yo'q ✅"]
         cur.execute(
-            "SELECT id, worker, currency, amount, turi FROM kassa WHERE status = 'kutilmoqda' ORDER BY id"
+            "SELECT k.id, k.worker, k.currency, k.amount, k.turi, k.guruh_id, "
+            "(SELECT tashqi_raqam FROM orders o WHERE o.guruh_id = k.guruh_id LIMIT 1) "
+            "FROM kassa k WHERE k.status = 'kutilmoqda' ORDER BY k.id"
         )
-        pend = cur.fetchall()
+        pend = [(pid, w, c, a, t + (f" (№{tq or g})" if g else "")) for pid, w, c, a, t, g, tq in cur.fetchall()]
         conn.close()
         if pend:
             lines += ["", "⏳ Tasdiqlashingizni kutayotganlar:"]
             for _, w, c, a, t in pend:
-                what = "berdim" if t == "berdi" else "maoshimga oldim"
+                what = ("berdim" + t[5:]) if t.startswith("berdi") else "maoshimga oldim"
                 lines.append(f"   {w}: {fmt_cash(c, a)} {what}")
         lines += ["", "Pulni o'zingiz olganingizni yozish: /kassaoldim <ism> <summa>",
                   "Misol: /kassaoldim Hojiakbar 500   yoki   /kassaoldim Hojiakbar 3000000som"]
         await update.message.reply_text("\n".join(lines), reply_markup=kassa_olindi_keyboard())
         if pend:
             for pid, w, c, a, t in pend:
-                what = "berdim" if t == "berdi" else "maoshimga oldim (avans)"
+                what = ("berdim" + t[5:]) if t.startswith("berdi") else "maoshimga oldim (avans)"
                 await update.message.reply_text(
                     f"💵 {w}: \"{fmt_cash(c, a)} {what}\"",
                     reply_markup=InlineKeyboardMarkup([[
@@ -10835,7 +10837,78 @@ async def kassa(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def kassa_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
-    if data in ("kas:berdi", "kas:maosh"):
+    if data == "kas:berdi" or data.startswith("kas:bo:") or data == "kas:bsum" or data == "kas:bx":
+        worker = get_linked_worker(update)
+        if not worker:
+            await query.answer("Siz ishchi sifatida bog'lanmagansiz.", show_alert=True)
+            return
+        await query.answer()
+        if data == "kas:bx":
+            await query.edit_message_text("Bekor qilindi.")
+            return
+        if data == "kas:bsum":
+            context.user_data["awaiting"] = "kassa_berdi"
+            await query.edit_message_text(
+                "✍️ Qancha egaga bergan pulni yozing.\nDollar bo'lsa: 500\nSo'm bo'lsa oxiriga som qo'shing: 3000000som"
+            )
+            return
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT guruh_id FROM kassa WHERE LOWER(worker) = LOWER(?) AND turi = 'berdi' AND status = 'kutilmoqda' "
+            "AND guruh_id IS NOT NULL",
+            (worker,),
+        )
+        pending_g = {r[0] for r in cur.fetchall()}
+        open_rows = [r for r in kassa_open_orders(cur, worker) if r[1] not in pending_g]
+        if data == "kas:berdi":
+            conn.close()
+            if not open_rows:
+                await query.message.reply_text(
+                    "✅ Sizda egaga berilmagan buyurtma puli yo'q"
+                    + (" (yoki hammasi tasdiq kutyapti)." if pending_g else ".")
+                )
+                return
+            rows = [[InlineKeyboardButton(f"№{t or g} — {fmt_cash(c, a)}", callback_data=f"kas:bo:{kid}")]
+                    for kid, g, c, a, d, t in open_rows[-15:][::-1]]
+            rows.append([InlineKeyboardButton("✏️ Boshqa summa", callback_data="kas:bsum")])
+            rows.append([InlineKeyboardButton("❌ Bekor", callback_data="kas:bx")])
+            await query.message.reply_text(
+                "💵 Qaysi buyurtma pulini egaga berdingiz? (har birini alohida bosing)",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+        kid = int(data.split(":")[2])
+        row = next((r for r in open_rows if r[0] == kid), None)
+        if row is None:
+            conn.close()
+            await query.edit_message_text("Bu buyurtma puli allaqachon berilgan yoki tasdiq kutmoqda.")
+            return
+        _, gid, currency, amount, _, tashqi = row
+        now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+        cur.execute(
+            "INSERT INTO kassa (worker, currency, amount, turi, guruh_id, status, created_at) "
+            "VALUES (?, ?, ?, 'berdi', ?, 'kutilmoqda', ?)",
+            (worker, currency, amount, gid, now),
+        )
+        pid = cur.lastrowid
+        desc = order_short_desc(cur, gid)
+        bal = kassa_balance(cur, worker)
+        conn.commit()
+        conn.close()
+        label = f"№{tashqi or gid}"
+        await query.edit_message_text(f"⏳ Yuborildi: {label} — {fmt_cash(currency, amount)} egaga berdim. Egasi tasdiqlashini kuting.")
+        if OWNER_ID:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"💵 {worker}: {label} — {fmt_cash(currency, amount)} berdim\n{desc}\nHozir unda: {kassa_balance_text(bal)}",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ Oldim / tasdiqlayman", callback_data=f"kas:ok:{pid}"),
+                    InlineKeyboardButton("❌ Yo'q", callback_data=f"kas:no:{pid}"),
+                ]]),
+            )
+        return
+    if data == "kas:maosh":
         worker = get_linked_worker(update)
         if not worker:
             await query.answer("Siz ishchi sifatida bog'lanmagansiz.", show_alert=True)
