@@ -2410,7 +2410,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-01 (67) | ishchi pulni buyurtma bo'yicha beradi"
+BOT_VERSION = "2026-12-01 (68) | rad xabari yumshoqroq"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -10948,7 +10948,9 @@ async def kassa_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if tg:
             try:
                 await context.bot.send_message(
-                    chat_id=tg, text=f"❌ Egasi tasdiqlamadi: {fmt_cash(currency, amount)}. Egasi bilan gaplashing."
+                    chat_id=tg,
+                    text=f"↩️ So'rovingiz qaytarildi: {fmt_cash(currency, amount)}.\n"
+                    "Egasi buni boshqa usulda yozadi yoki siz bilan gaplashadi.",
                 )
             except Exception:
                 pass
