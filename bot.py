@@ -218,6 +218,10 @@ def init_db():
         # Mebel ombordan chiqib ketgan vaqt ("📦 Ombordan chiqdi"). Bo'sh bo'lmasa, zaxira allaqachon
         # ayrilgan - "bajarildi" paytida qayta ayrilmaydi.
         cur.execute("ALTER TABLE orders ADD COLUMN chiqdi_at TEXT")
+    for col in ("chala_izoh", "chala_at", "chala_bitdi_at"):
+        if col not in orders_columns:
+            # Topshirilgan, lekin ishi chala qolgan buyurtma (oyna, truba, rostlash...).
+            cur.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT")
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS komplekt_tarkibi (
@@ -2255,6 +2259,10 @@ async def handle_awaiting_text(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
+    if awaiting in ("chala_izoh", "chala_pul"):
+        await chala_text(update, context, awaiting, text)
+        return
+
     if awaiting in ("mij_tolov", "mij_qarz"):
         await mijoz_text(update, context, awaiting, text)
         return
@@ -2327,6 +2335,7 @@ async def handle_awaiting_text(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         private = bool(update.effective_chat and update.effective_chat.type == "private")
         await update.message.reply_text(result_text, reply_markup=menu_for(update) if private else None)
+        await ask_chala_question(update.message, pending["guruh_id"])
         return
 
     args = text.split()
@@ -2410,7 +2419,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-01 (68) | rad xabari yumshoqroq"
+BOT_VERSION = "2026-12-02 (69) | ⏳ chala qolgan buyurtmalar"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -5915,6 +5924,11 @@ async def job_ishchi_eslatma(context: ContextTypes.DEFAULT_TYPE):
                 if texts:
                     t = t.split("\n", 2)[2]  # salomni takrorlamaslik
                 texts.append(t)
+        mine = [r for r in chala_rows() if r[5] and r[5].lower() == name.lower()]
+        if mine:
+            note = "⏳ Bitirilmagan ishlaringiz:\n" + "\n".join("   " + chala_line(r) for r in mine) + \
+                   "\nBitirganda: /chala → ✅ Endi bitdi"
+            texts.append(note if texts else f"🌅 Xayrli tong, {name}!\n\n" + note)
         conn = get_conn()
         cur = conn.cursor()
         bal = kassa_balance(cur, name)
@@ -9733,6 +9747,13 @@ async def build_nazorat():
         if dl < today:
             overdue.append(f"   {label} — {g['deadline_display']} ({(today - dl).days} kun o'tgan)")
 
+    chala = chala_rows()
+    chala_ids = {r[0] for r in chala}
+    unpaid = [u for u in unpaid if u[0] not in chala_ids]
+    if chala:
+        problems += 1
+        lines += ["", f"⏳ Chala qolgan buyurtmalar ({len(chala)} ta) — /chala:"]
+        lines += ["   " + chala_line(r) for r in chala[:10]]
     if overdue:
         problems += 1
         lines += ["", f"⏰ Muddati o'tgan, topshirilmagan ({len(overdue)} ta):"] + overdue[:10]
@@ -11468,6 +11489,243 @@ async def pc_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bot=context.bot,
     )
     await query.edit_message_text(result_text)
+    await ask_chala_question(query.message, pending["guruh_id"])
+
+
+# ---------------------------------------------------------------------------
+# ⏳ CHALA QOLGAN BUYURTMALAR: topshirildi, lekin ishi tugamagan (oyna, truba, rostlash...)
+# ---------------------------------------------------------------------------
+def chala_question_markup(gid):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Ha, to'liq bitdi", callback_data=f"ch:full:{gid}")],
+        [InlineKeyboardButton("🔧 Ish chala qoldi (oyna, truba, rostlash...)", callback_data=f"ch:part:{gid}")],
+    ])
+
+
+async def ask_chala_question(message, gid):
+    try:
+        await message.reply_text("❓ Buyurtma to'liq bitdimi?", reply_markup=chala_question_markup(gid))
+    except Exception as e:
+        logger.warning("Chala savoli yuborilmadi: %s", e)
+
+
+def chala_rows():
+    """[(guruh_id, label, customer, izoh, kunlar, worker, qolgan_pul$)] - bitmagan chala buyurtmalar."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT guruh_id, MAX(tashqi_raqam), MAX(customer), MAX(chala_izoh), MAX(chala_at) FROM orders "
+        "WHERE chala_at IS NOT NULL AND chala_bitdi_at IS NULL GROUP BY guruh_id ORDER BY MAX(chala_at)"
+    )
+    rows = cur.fetchall()
+    out = []
+    now = datetime.now(TASHKENT_TZ)
+    for gid, tashqi, cust, izoh, at in rows:
+        try:
+            t = datetime.fromisoformat(at)
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=TASHKENT_TZ)
+            days = (now - t).days
+        except (TypeError, ValueError):
+            days = 0
+        cur.execute(
+            "SELECT worker FROM work_log WHERE turi = 'yigish' AND order_id IN (SELECT id FROM orders WHERE guruh_id = ?) LIMIT 1",
+            (gid,),
+        )
+        w = cur.fetchone()
+        cur.execute("SELECT expected_value, received_amount FROM mijoz_tolovlar WHERE guruh_id = ?", (gid,))
+        pay = cur.fetchone()
+        qolgan = max((pay[0] - pay[1]) if pay else 0, 0)
+        out.append((gid, order_label(gid, tashqi), cust, izoh, days, w[0] if w else None, qolgan))
+    conn.close()
+    return out
+
+
+def chala_line(r):
+    gid, label, cust, izoh, days, worker, qolgan = r
+    warn = " ⚠️" if days >= 3 else ""
+    return (f"{label} — 🔧 {izoh or '?'} ({days} kundan beri){warn}"
+            + (f", 💵 {format_money(qolgan, 'usd')} olinmagan" if qolgan else "")
+            + (f" · {worker}" if worker else ""))
+
+
+async def chala_mark(context, user, gid, izoh, notify=True):
+    now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+    conn = get_conn()
+    conn.execute(
+        "UPDATE orders SET chala_izoh = ?, chala_at = ?, chala_bitdi_at = NULL WHERE guruh_id = ?",
+        (izoh, now, gid),
+    )
+    conn.commit()
+    cur = conn.cursor()
+    cur.execute("SELECT MAX(tashqi_raqam), MAX(customer) FROM orders WHERE guruh_id = ?", (gid,))
+    tashqi, cust = cur.fetchone()
+    cur.execute("SELECT expected_value, received_amount FROM mijoz_tolovlar WHERE guruh_id = ?", (gid,))
+    pay = cur.fetchone()
+    conn.close()
+    label = order_label(gid, tashqi)
+    pay_txt = ""
+    if pay:
+        pay_txt = f"\n💵 Olindi: {format_money(pay[1], 'usd')} (narxi {format_money(pay[0], 'usd')}"
+        pay_txt += f", qoldi {format_money(pay[0] - pay[1], 'usd')})" if pay[0] > pay[1] else ")"
+    if notify and OWNER_ID is not None and user and user.id != OWNER_ID:
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"⏳ {user.full_name} {label} ni CHALA topshirdi\n👤 {cust or ''}\n🔧 Qoldi: {izoh}{pay_txt}",
+            )
+        except Exception as e:
+            logger.warning("Chala xabari egaga yuborilmadi: %s", e)
+    return label, pay_txt
+
+
+async def chala_finish(context, user, gid, extra_cash=None):
+    """Chala buyurtmani bitdi deb yopadi; extra_cash=(valyuta, summa) bo'lsa qo'shimcha to'lov yoziladi."""
+    now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT MAX(tashqi_raqam), MAX(customer), MAX(chala_izoh) FROM orders WHERE guruh_id = ?", (gid,))
+    tashqi, cust, izoh = cur.fetchone()
+    usd = 0
+    if extra_cash:
+        currency, amount = extra_cash
+        usd = amount if currency == "usd" else int(round(amount / max(get_exchange_rate(), 1)))
+        cur.execute("UPDATE mijoz_tolovlar SET received_amount = received_amount + ? WHERE guruh_id = ?", (usd, gid))
+    cur.execute("UPDATE orders SET chala_bitdi_at = ? WHERE guruh_id = ?", (now, gid))
+    cur.execute("SELECT expected_value, received_amount FROM mijoz_tolovlar WHERE guruh_id = ?", (gid,))
+    pay = cur.fetchone()
+    conn.commit()
+    conn.close()
+    worker = None
+    if user and (OWNER_ID is None or user.id != OWNER_ID):
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT worker_name FROM worker_accounts WHERE telegram_id = ?", (user.id,))
+        w = cur.fetchone()
+        conn.close()
+        worker = w[0] if w else None
+    bal_txt = ""
+    if extra_cash and worker:
+        kassa_add_olindi(worker, extra_cash[0], extra_cash[1], gid)
+        conn = get_conn()
+        bal_txt = f"\n💰 Hozir {worker}da: {kassa_balance_text(kassa_balance(conn.cursor(), worker))}"
+        conn.close()
+    label = order_label(gid, tashqi)
+    lines = [f"✅ {label} endi to'liq bitdi (🔧 {izoh or ''})"]
+    if extra_cash:
+        lines.append(f"💵 Qo'shimcha olindi: {fmt_cash(*extra_cash)}")
+    if pay:
+        q = pay[0] - pay[1]
+        lines.append(f"🏪 {cust}: " + (f"bu buyurtmadan hali {format_money(q, 'usd')} olinmagan" if q > 0 else "bu buyurtma puli to'liq"))
+    text = "\n".join(lines)
+    if OWNER_ID is not None and user and user.id != OWNER_ID:
+        try:
+            await context.bot.send_message(chat_id=OWNER_ID, text=f"{user.full_name}: " + text + bal_txt)
+        except Exception as e:
+            logger.warning("Bitdi xabari egaga yuborilmadi: %s", e)
+    return text + bal_txt
+
+
+async def chala_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not (is_owner(update) or get_linked_worker(update)):
+        await query.answer("Sizda bu amal uchun huquq yo'q.", show_alert=True)
+        return
+    await query.answer()
+    _, action, gid = query.data.split(":", 2)
+    gid = int(gid)
+    if action == "full":
+        await query.edit_message_text("✅ To'liq bitdi.")
+        return
+    if action == "part":
+        context.user_data["awaiting"] = "chala_izoh"
+        context.user_data["chala_gid"] = gid
+        await query.edit_message_text(
+            "🔧 Nima qoldi? Qisqa yozing.\nMasalan: kamod oynasi qo'yilmadi / shkafga truba / eshik rostlanmagan"
+        )
+        return
+    if action == "done":
+        await query.edit_message_text(
+            query.message.text + "\n\n💵 Qo'shimcha pul olindimi?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💵 Ha, summani yozaman", callback_data=f"ch:pay:{gid}")],
+                [InlineKeyboardButton("🏪 Yo'q (pul yo'q yoki do'kon o'zi beradi)", callback_data=f"ch:nopay:{gid}")],
+            ]),
+        )
+        return
+    if action == "pay":
+        context.user_data["awaiting"] = "chala_pul"
+        context.user_data["chala_gid"] = gid
+        await query.edit_message_text("💵 Qancha olindi? Masalan: 200  yoki  2500000som")
+        return
+    if action == "nopay":
+        text = await chala_finish(context, update.effective_user, gid)
+        await query.edit_message_text(text)
+        return
+
+
+async def chala_text(update, context, awaiting, text):
+    gid = context.user_data.get("chala_gid")
+    if not gid:
+        context.user_data["awaiting"] = None
+        return
+    if awaiting == "chala_izoh":
+        izoh = text.strip()[:200]
+        if not izoh:
+            await update.message.reply_text("Nima qolganini qisqa yozing.")
+            return
+        context.user_data["awaiting"] = None
+        label, pay_txt = await chala_mark(context, update.effective_user, gid, izoh)
+        await update.message.reply_text(
+            f"⏳ {label} — CHALA deb belgilandi.\n🔧 Qoldi: {izoh}{pay_txt}\n\n"
+            "Bitirganda: /chala → shu buyurtma → ✅ Endi bitdi"
+        )
+        return
+    if awaiting == "chala_pul":
+        parsed = parse_cash(text)
+        if parsed is None or parsed[1] <= 0:
+            await update.message.reply_text("Summani tushunmadim. Masalan: 200  yoki  2500000som")
+            return
+        context.user_data["awaiting"] = None
+        await update.message.reply_text(await chala_finish(context, update.effective_user, gid, parsed))
+
+
+async def chala_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/chala - bitmagan chala buyurtmalar. Ega: /chala <bot raqami> <izoh> - qo'lda chala qilish."""
+    if not (is_owner(update) or get_linked_worker(update)):
+        await deny_access(update)
+        return
+    args = context.args or []
+    if args and args[0].isdigit() and is_owner(update):
+        gid = int(args[0])
+        izoh = " ".join(args[1:]).strip()
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT status FROM orders WHERE guruh_id = ? LIMIT 1", (gid,))
+        r = cur.fetchone()
+        conn.close()
+        if not r:
+            await update.message.reply_text(f"№{gid} topilmadi.")
+            return
+        if not izoh:
+            await update.message.reply_text("Nima qolganini ham yozing: /chala 380 kamod oynasi qo'yilmadi")
+            return
+        label, pay_txt = await chala_mark(context, update.effective_user, gid, izoh, notify=False)
+        await update.message.reply_text(f"⏳ {label} — CHALA deb belgilandi.\n🔧 Qoldi: {izoh}{pay_txt}")
+        return
+    rows = chala_rows()
+    if not rows:
+        await update.message.reply_text(
+            "✅ Chala qolgan buyurtma yo'q."
+            + ("\n\nQo'lda belgilash: /chala <bot raqami> <nima qoldi>" if is_owner(update) else "")
+        )
+        return
+    await update.message.reply_text(f"⏳ Chala qolgan buyurtmalar: {len(rows)} ta")
+    for r in rows:
+        await update.message.reply_text(
+            chala_line(r) + (f"\n👤 {r[2]}" if r[2] else ""),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Endi bitdi", callback_data=f"ch:done:{r[0]}")]]),
+        )
 
 
 async def bq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -13830,6 +14088,8 @@ def main():
     app.add_handler(CommandHandler("aksessuarqoshish", aksessuarqoshish))
     app.add_handler(CommandHandler("aiqoida", aiqoida))
     app.add_handler(CommandHandler("nazorat", nazorat_cmd))
+    app.add_handler(CommandHandler("chala", chala_cmd))
+    app.add_handler(CallbackQueryHandler(chala_callback, pattern=r"^ch:"))
     app.add_handler(CommandHandler("aiqoidaochir", aiqoidaochir))
     app.add_handler(CallbackQueryHandler(zk_callback, pattern=r"^zk:"))
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['qoldiq']}$"), qoldiq))
