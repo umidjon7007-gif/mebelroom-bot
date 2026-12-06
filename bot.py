@@ -1649,12 +1649,18 @@ def ob_item_menu_text(ob):
     return "\n".join(lines)
 
 
+def model_has_komplekt(items):
+    low = {str(i).lower() for i in items}
+    return all(it in low for it in KOMPLEKT_ITEMS)
+
+
 def ob_item_keyboard(ob):
     buttons = []
     for it in ob["item_list"]:
         label = f"✅ {it} ({ob['items'][it]})" if it in ob["items"] else it
         buttons.append([InlineKeyboardButton(label, callback_data=f"ob:item:{it}")])
-    buttons.append([InlineKeyboardButton("📦 Komplekt (barchasi)", callback_data="ob:komplekt")])
+    if model_has_komplekt(ob["item_list"]):
+        buttons.append([InlineKeyboardButton("📦 Komplekt (barchasi)", callback_data="ob:komplekt")])
     if ob["komplekt"]:
         buttons.append([InlineKeyboardButton("🔄 Komplektda almashtirish / olib tashlash", callback_data="ob:swap:menu")])
     buttons.append([InlineKeyboardButton("🔁 Boshqa modeldan qo'shish", callback_data="ob:othermodel")])
@@ -1984,7 +1990,8 @@ async def ob_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton(it, callback_data=f"ob:othermodel:item:{other_model}|{it}")]
             for it in other_item_list
         ]
-        buttons.append([InlineKeyboardButton("📦 Komplekt (barchasi)", callback_data=f"ob:othermodel:komplekt:{other_model}")])
+        if model_has_komplekt(other_item_list):
+            buttons.append([InlineKeyboardButton("📦 Komplekt (barchasi)", callback_data=f"ob:othermodel:komplekt:{other_model}")])
         buttons.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="ob:othermodel")])
         await query.edit_message_text(
             f"🔁 {other_model.capitalize()} — qaysi detal?", reply_markup=InlineKeyboardMarkup(buttons)
@@ -2419,7 +2426,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-02 (69) | ⏳ chala qolgan buyurtmalar"
+BOT_VERSION = "2026-12-06 (70) | komplektsiz modellarda Komplekt tugmasi yo'q"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
