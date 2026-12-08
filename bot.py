@@ -567,6 +567,7 @@ def init_db():
     cur.execute("PRAGMA table_info(mijoz_tolovlar)")
     if "izoh" not in {r[1] for r in cur.fetchall()}:
         cur.execute("ALTER TABLE mijoz_tolovlar ADD COLUMN izoh TEXT")
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('kirimxabar', '[\"nodir\"]')")
     cur.execute("SELECT value FROM settings WHERE key = 'aksessuar_seeded'")
     if cur.fetchone() is None:
         cur.execute("INSERT OR IGNORE INTO narxlar (turi, model, item, rate) VALUES ('aksessuar', '', 'truba', 5)")
@@ -1341,6 +1342,12 @@ async def change_stock_core(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     conn.commit()
     conn.close()
 
+    if change_type == "kirim" and not is_owner(update):
+        try:
+            await kirimxabar_buffer(update, context, model, item, product_display, amount, new_qty)
+        except Exception as e:
+            logger.warning("Kirim xabari buferi xato: %s", e)
+
     verb = "qo'shildi" if change_type == "kirim" else "ayirildi"
     emoji = "📥" if change_type == "kirim" else "📤"
     text = (
@@ -1375,6 +1382,81 @@ async def change_stock_core(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     await update.effective_message.reply_text(text, reply_markup=markup)
     if pending_kim_id is not None:
         await send_kim_question(update.effective_message, pending_kim_id, product_display, amount)
+
+
+def kirimxabar_list():
+    try:
+        return [n.lower() for n in json.loads(get_setting("kirimxabar") or "[]")]
+    except ValueError:
+        return []
+
+
+async def kirimxabar_buffer(update, context, model, item, product_display, amount, new_qty):
+    """Belgilangan ishchi kirim qilsa - 30 soniya ichidagilarni yig'ib, egaga bitta xabar."""
+    worker = get_linked_worker(update)
+    if not worker or OWNER_ID is None or worker.lower() not in kirimxabar_list():
+        return
+    conn = get_conn()
+    rate = get_rate(conn.cursor(), "upakovka", model, item)
+    conn.close()
+    uid = update.effective_user.id
+    buf = context.bot_data.setdefault("kirimxabar_buf", {})
+    entry = buf.get(uid)
+    if entry is None:
+        entry = {"worker": worker, "lines": [], "sum": 0}
+        buf[uid] = entry
+        if context.job_queue is not None:
+            context.job_queue.run_once(kirimxabar_flush, 30, data=uid)
+    entry["lines"].append(f"• {product_display} +{amount} → {new_qty} ta")
+    entry["sum"] += amount * rate
+    if context.job_queue is None:
+        await kirimxabar_send(context, uid)
+
+
+async def kirimxabar_send(context, uid):
+    entry = context.bot_data.get("kirimxabar_buf", {}).pop(uid, None)
+    if not entry:
+        return
+    text = (f"📥 {entry['worker']} kirim qildi ({datetime.now(TASHKENT_TZ):%H:%M}):\n" + "\n".join(entry["lines"])
+            + (f"\n👷 Upakovka puli: {format_money(entry['sum'], 'som')}" if entry["sum"] else ""))
+    try:
+        await context.bot.send_message(chat_id=OWNER_ID, text=text)
+    except Exception as e:
+        logger.warning("Kirim xabari egaga yuborilmadi: %s", e)
+
+
+async def kirimxabar_flush(context: ContextTypes.DEFAULT_TYPE):
+    await kirimxabar_send(context, context.job.data)
+
+
+async def kirimxabar_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await deny_access(update)
+        return
+    args = context.args or []
+    names = kirimxabar_list()
+    if len(args) >= 2 and args[-1].lower() in ("ha", "yoq", "yo'q"):
+        name = " ".join(args[:-1]).strip()
+        known = known_worker_names()
+        real = known.get(name.lower())
+        if not real:
+            await update.message.reply_text(f"'{name}' degan ishchi topilmadi.")
+            return
+        if args[-1].lower() == "ha":
+            if real.lower() not in names:
+                names.append(real.lower())
+        else:
+            names = [n for n in names if n != real.lower()]
+        set_setting("kirimxabar", json.dumps(names, ensure_ascii=False))
+        await update.message.reply_text(
+            f"✅ {real}: kirim qilganda sizga xabar " + ("keladi." if args[-1].lower() == "ha" else "kelmaydi.")
+        )
+        return
+    await update.message.reply_text(
+        "📥 Kirim qilganda sizga xabar keladigan ishchilar: " + (", ".join(n.capitalize() for n in names) or "hech kim")
+        + "\n\nYoqish: /kirimxabar Nodir ha\nO'chirish: /kirimxabar Nodir yoq"
+        + "\n(Kechki 🔍 nazoratda hamma ishchilarning bugungi kirimi baribir ko'rinadi.)"
+    )
 
 
 async def sb_start(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str):
@@ -2426,7 +2508,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-06 (70) | komplektsiz modellarda Komplekt tugmasi yo'q"
+BOT_VERSION = "2026-12-09 (71) | ishchi kirimi haqida egaga xabar (/kirimxabar)"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -9781,6 +9863,23 @@ async def build_nazorat():
     if neg:
         problems += 1
         lines += ["", f"📦 Minusda qolgan detallar ({len(neg)} ta):", "   " + ", ".join(f"{m} {i} {q}" for m, i, q in neg[:15])]
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT worker, model, item, SUM(amount), SUM(total) FROM work_log WHERE turi = 'upakovka' "
+        "AND substr(created_at, 1, 10) = ? GROUP BY worker, model, item ORDER BY worker",
+        (datetime.now().date().isoformat(),),
+    )
+    kir = cur.fetchall()
+    conn.close()
+    if kir:
+        by_w = {}
+        for w, m, it, a, t in kir:
+            d = by_w.setdefault(w, [[], 0])
+            d[0].append(f"{m} {it} {a}")
+            d[1] += t or 0
+        lines += ["", "📥 Bugungi kirimlar (upakovka):"]
+        lines += [f"   {w}: {', '.join(v[0])} — {format_money(v[1], 'som')}" for w, v in by_w.items()]
     lines += ["", f"✅ Bugun topshirilgan buyurtmalar: {done_today} ta"]
     if not problems:
         lines += ["", "👍 Bugun hammasi joyida."]
@@ -14096,6 +14195,7 @@ def main():
     app.add_handler(CommandHandler("aiqoida", aiqoida))
     app.add_handler(CommandHandler("nazorat", nazorat_cmd))
     app.add_handler(CommandHandler("chala", chala_cmd))
+    app.add_handler(CommandHandler("kirimxabar", kirimxabar_cmd))
     app.add_handler(CallbackQueryHandler(chala_callback, pattern=r"^ch:"))
     app.add_handler(CommandHandler("aiqoidaochir", aiqoidaochir))
     app.add_handler(CallbackQueryHandler(zk_callback, pattern=r"^zk:"))
