@@ -2508,7 +2508,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-09 (71) | ishchi kirimi haqida egaga xabar (/kirimxabar)"
+BOT_VERSION = "2026-12-10 (72) | chala: ✅ bitdi tugmasi nazoratda va ertalabki eslatmada"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -6030,7 +6030,9 @@ async def job_ishchi_eslatma(context: ContextTypes.DEFAULT_TYPE):
         if not texts:
             continue
         try:
-            await context.bot.send_message(chat_id=tg_id, text="\n\n".join(texts))
+            await context.bot.send_message(
+                chat_id=tg_id, text="\n\n".join(texts), reply_markup=chala_buttons(mine) if mine else None
+            )
         except Exception as e:
             logger.warning("Ishchi eslatmasi yuborilmadi (%s): %s", name, e)
 
@@ -9886,10 +9888,23 @@ async def build_nazorat():
     return "\n".join(lines), bool(fresh)
 
 
+def chala_buttons(rows):
+    if not rows:
+        return None
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ {r[1].split(' (')[0]} bitdi — {r[3] or ''}"[:60], callback_data=f"ch:ask:{r[0]}")]
+        for r in rows[:10]
+    ])
+
+
 async def send_nazorat(context, chat_id):
     text, has_fresh = await build_nazorat()
-    for chunk_start in range(0, len(text), 3800):
-        await context.bot.send_message(chat_id=chat_id, text=text[chunk_start:chunk_start + 3800])
+    chunks = [text[i:i + 3800] for i in range(0, len(text), 3800)]
+    kb = chala_buttons(chala_rows())
+    for idx, chunk in enumerate(chunks):
+        await context.bot.send_message(
+            chat_id=chat_id, text=chunk, reply_markup=kb if idx == len(chunks) - 1 else None
+        )
     if has_fresh:
         await send_unwritten_list(context, chat_id, quiet_if_empty=True)
 
@@ -11748,6 +11763,19 @@ async def chala_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["chala_gid"] = gid
         await query.edit_message_text(
             "🔧 Nima qoldi? Qisqa yozing.\nMasalan: kamod oynasi qo'yilmadi / shkafga truba / eshik rostlanmagan"
+        )
+        return
+    if action == "ask":
+        r = next((x for x in chala_rows() if x[0] == gid), None)
+        if r is None:
+            await query.message.reply_text("✅ Bu buyurtma allaqachon bitdi deb belgilangan.")
+            return
+        await query.message.reply_text(
+            chala_line(r) + "\n\n💵 Qo'shimcha pul olindimi?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💵 Ha, summani yozaman", callback_data=f"ch:pay:{gid}")],
+                [InlineKeyboardButton("🏪 Yo'q (pul yo'q yoki do'kon o'zi beradi)", callback_data=f"ch:nopay:{gid}")],
+            ]),
         )
         return
     if action == "done":
