@@ -2508,7 +2508,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-10 (72) | chala: ✅ bitdi tugmasi nazoratda va ertalabki eslatmada"
+BOT_VERSION = "2026-12-15 (73) | ishchi ishlari turlarga ajratildi + yig'ish tarkibi model bo'yicha"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -13295,7 +13295,31 @@ async def kopsotilgan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 
-def build_worker_maosh_lines(cur, worker):
+def yigish_order_label(cur, guruh_id):
+    """Yig'ish ro'yxati uchun buyurtma tarkibi: har bir model alohida, sonlari va mijoz bilan.
+    Masalan: 'Mebel For Home — maya: kamod, krovat 2; anta: shkaf'."""
+    cur.execute(
+        "SELECT model, item, amount, mod_type, customer FROM orders WHERE guruh_id = ? ORDER BY id",
+        (guruh_id,),
+    )
+    order_rows = cur.fetchall()
+    if not order_rows:
+        return "buyurtma o'chirilgan"
+    by_model = {}
+    for model, item, amount, mod_type, _ in order_rows:
+        parts = by_model.setdefault(model, [])
+        name = "komplekt" if item is None else item
+        if mod_type == "-":
+            name = f"-{name}"
+        if amount and amount > 1:
+            name = f"{name} {amount}"
+        parts.append(name)
+    body = "; ".join(f"{m}: {', '.join(p)}" for m, p in by_model.items())
+    customer = order_rows[0][4]
+    return f"{customer} — {body}" if customer else body
+
+
+def build_worker_maosh_lines(cur, worker, turi_filter=None):
     """Bitta ishchining to'lanmagan ishlarini ixcham qatorlarga yig'adi:
     yig'ish ishlari BUYURTMA RAQAMI va TARKIBI (masalan 'Vena komplekt' yoki
     'Kafino: krovat, parta') bo'yicha guruhlanadi, upakovka ishlari esa
@@ -13312,6 +13336,8 @@ def build_worker_maosh_lines(cur, worker):
         (worker,),
     )
     rows = cur.fetchall()
+    if turi_filter:
+        rows = [r for r in rows if r[0] == turi_filter]
     if not rows:
         return [], 0, {}
 
@@ -13334,16 +13360,7 @@ def build_worker_maosh_lines(cur, worker):
 
     lines = []
     for guruh_id, info in sorted(yigish_by_guruh.items()):
-        cur.execute("SELECT model, item FROM orders WHERE guruh_id = ?", (guruh_id,))
-        order_rows = cur.fetchall()
-        if len(order_rows) == 1 and order_rows[0][1] is None:
-            label = f"{order_rows[0][0]} komplekt"
-        elif order_rows:
-            model_name = order_rows[0][0]
-            item_names = [r[1] for r in order_rows if r[1] is not None]
-            label = f"{model_name}: " + ", ".join(item_names) if item_names else model_name
-        else:
-            label = "buyurtma o'chirilgan"
+        label = yigish_order_label(cur, guruh_id)
         lines.append(f"  🚚 №{guruh_id} ({label}): {format_money(info['total'], 'som')}  ({info['date']})")
 
     turi_icon = {"upakovka": "📦", "spinka": "🔨"}
@@ -13476,14 +13493,47 @@ async def wk_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     back = InlineKeyboardMarkup([[InlineKeyboardButton(f"⬅️ {worker}", callback_data=f"wk:w:{wid}")]])
     if action == "ish":
+        # Avval turini tanlash: yig'ish / upakovka / spinka / hammasi
         conn = get_conn()
         cur = conn.cursor()
-        lines, total, turi_totals = build_worker_maosh_lines(cur, worker)
+        cur.execute(
+            "SELECT turi, COALESCE(SUM(total),0) FROM work_log WHERE worker = ? AND paid = 0 GROUP BY turi",
+            (worker,),
+        )
+        sums = dict(cur.fetchall())
         conn.close()
-        if not lines:
+        total = sum(sums.values())
+        if not total and not sums:
             await query.edit_message_text(f"🔨 {worker} — to'lanmagan ish yo'q.", reply_markup=back)
             return
-        out = [f"🔨 {worker} — to'lanmagan ishlari:", ""] + lines + [""] + format_turi_totals(turi_totals)
+        turi_label = {"yigish": "🚚 Yig'ish", "upakovka": "📦 Upakovka", "spinka": "🔨 Spinka"}
+        buttons = []
+        order = ["yigish", "upakovka", "spinka"] + sorted(t for t in sums if t not in ("yigish", "upakovka", "spinka"))
+        for t in order:
+            if t in sums:
+                buttons.append([InlineKeyboardButton(
+                    f"{turi_label.get(t, t)} — {format_money(sums[t], 'som')}", callback_data=f"wk:ist:{wid}:{t}"
+                )])
+        buttons.append([InlineKeyboardButton("📋 Hammasi", callback_data=f"wk:ist:{wid}:all")])
+        buttons.append([InlineKeyboardButton(f"⬅️ {worker}", callback_data=f"wk:w:{wid}")])
+        await query.edit_message_text(
+            f"🔨 {worker} — qilgan ishlari (to'lanmagan)\n💰 Jami: {format_money(total, 'som')}\n\nQaysi turini ko'rasiz?",
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
+        return
+    if action == "ist":
+        turi = parts[3] if len(parts) > 3 else "all"
+        turi_filter = None if turi == "all" else turi
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Turlar", callback_data=f"wk:ish:{wid}")]])
+        conn = get_conn()
+        cur = conn.cursor()
+        lines, total, turi_totals = build_worker_maosh_lines(cur, worker, turi_filter)
+        conn.close()
+        if not lines:
+            await query.edit_message_text(f"🔨 {worker} — bu turda to'lanmagan ish yo'q.", reply_markup=back)
+            return
+        title = {"yigish": "🚚 Yig'ish", "upakovka": "📦 Upakovka", "spinka": "🔨 Spinka"}.get(turi, "to'lanmagan ishlari")
+        out = [f"🔨 {worker} — {title}:", ""] + lines + [""] + format_turi_totals(turi_totals)
         out.append(f"💰 Jami: {format_money(total, 'som')}")
         text = "\n".join(out)
         if len(text) <= 3900:
