@@ -564,6 +564,47 @@ def init_db():
         )
         """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS butlovchi (
+            nomi TEXT PRIMARY KEY,
+            soni INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS butlovchi_qoida (
+            model TEXT NOT NULL DEFAULT '',
+            item TEXT NOT NULL,
+            butlovchi TEXT NOT NULL,
+            miqdor INTEGER NOT NULL,
+            UNIQUE(model, item, butlovchi)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS butlovchi_harakat (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nomi TEXT NOT NULL,
+            soni INTEGER NOT NULL,
+            turi TEXT NOT NULL,
+            guruh_id INTEGER,
+            user_name TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    cur.execute("SELECT value FROM settings WHERE key = 'butlovchi_seeded'")
+    if cur.fetchone() is None:
+        for it, nomi in [("krovat", "poddon 90"), ("krovat", "karkas 90"), ("krovat", "mexanizm"),
+                         ("krovat110", "poddon 110"), ("krovat110", "karkas 110"), ("krovat110", "mexanizm")]:
+            cur.execute(
+                "INSERT OR IGNORE INTO butlovchi_qoida (model, item, butlovchi, miqdor) VALUES ('', ?, ?, 1)",
+                (it, nomi),
+            )
+        cur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('butlovchi_seeded', '1')")
     cur.execute("PRAGMA table_info(mijoz_tolovlar)")
     if "izoh" not in {r[1] for r in cur.fetchall()}:
         cur.execute("ALTER TABLE mijoz_tolovlar ADD COLUMN izoh TEXT")
@@ -2508,7 +2549,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-15 (73) | ishchi ishlari turlarga ajratildi + yig'ish tarkibi model bo'yicha"
+BOT_VERSION = "2026-12-17 (74) | butlovchilar: poddon/karkas/mexanizm buyurtma chiqqanda ayiriladi"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -9867,6 +9908,10 @@ async def build_nazorat():
         lines += ["", f"📦 Minusda qolgan detallar ({len(neg)} ta):", "   " + ", ".join(f"{m} {i} {q}" for m, i, q in neg[:15])]
     conn = get_conn()
     cur = conn.cursor()
+    but_warn = butlovchi_nazorat_lines(cur)
+    if but_warn:
+        problems += 1
+        lines += ["", "🛏 Butlovchi yetmaydi:"] + but_warn + ["   (batafsil: /butqoldiq)"]
     cur.execute(
         "SELECT worker, model, item, SUM(amount), SUM(total) FROM work_log WHERE turi = 'upakovka' "
         "AND substr(created_at, 1, 10) = ? GROUP BY worker, model, item ORDER BY worker",
@@ -10283,6 +10328,7 @@ async def topshirilganibekor(update: Update, context: ContextTypes.DEFAULT_TYPE)
             stock_restored_lines.append(f"• {it}: +{qty}")
 
     spinka_restored = spinka_restore_orders(cur, order_ids)
+    but_back = butlovchi_restore(cur, guruh_id, "bekor/o'chirish")
     cur.execute(
         f"SELECT worker, total, paid FROM work_log WHERE order_id IN ({placeholders}) AND turi = 'yigish'",
         order_ids,
@@ -10307,6 +10353,8 @@ async def topshirilganibekor(update: Update, context: ContextTypes.DEFAULT_TYPE)
         lines.extend(stock_restored_lines)
     if spinka_restored:
         lines.append("🔨 Spinkali son qaytarildi: " + ", ".join(f"{m} {i} +{a}" for m, i, a in spinka_restored))
+    if but_back:
+        lines.append("🛏 Butlovchi qaytdi: " + ", ".join(but_back))
     if work_rows:
         lines.append("\n⚠️ Ishchi puli yozuvlari bekor qilindi:")
         for worker, total, paid in work_rows:
@@ -10392,6 +10440,7 @@ async def buyurtmaochirish(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 stock_restored_lines.append(f"• {it}: +{qty}")
 
     spinka_restored = spinka_restore_orders(cur, order_ids)
+    but_back = butlovchi_restore(cur, guruh_id, "bekor/o'chirish")
     cur.execute(
         f"SELECT worker, total, paid FROM work_log WHERE order_id IN ({placeholders}) AND turi = 'yigish'",
         order_ids,
@@ -10414,6 +10463,8 @@ async def buyurtmaochirish(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.extend(stock_restored_lines)
     if spinka_restored:
         lines.append("🔨 Spinkali son qaytarildi: " + ", ".join(f"{m} {i} +{a}" for m, i, a in spinka_restored))
+    if but_back:
+        lines.append("🛏 Butlovchi qaytdi: " + ", ".join(but_back))
     if work_rows:
         lines.append("\n⚠️ Ishchi puli yozuvlari ham o'chirildi:")
         for worker, total, paid in work_rows:
@@ -11481,6 +11532,408 @@ def _group_targets(cur, rows):
     return out
 
 
+# ---------------------------------------------------------------------------
+# 🛏 BUTLOVCHILAR: mahsulot bilan birga ketadigan narsalar (poddon, karkas, mexanizm, truba...)
+# Buyurtma ombordan chiqqanda (yoki topshirilganda, agar oldin chiqmagan bo'lsa) avtomatik ayiriladi.
+# Faqat kamida bir marta kirim qilingan (butlovchi jadvalida bor) narsalar nazorat qilinadi.
+# Yetmasa - chiqarish TO'XTATILADI (ega qarori).
+# ---------------------------------------------------------------------------
+
+BUT_ALIAS = {"karkaz": "karkas", "podon": "poddon", "poddom": "poddon", "mexanism": "mexanizm",
+             "mexanizim": "mexanizm", "mehanizm": "mexanizm"}
+
+
+def but_norm(name: str) -> str:
+    words = [BUT_ALIAS.get(w, w) for w in (name or "").lower().split()]
+    return " ".join(words)
+
+
+def butlovchi_rules(cur):
+    """{(model, item): {butlovchi: miqdor}}; model '' - hamma modellar uchun."""
+    cur.execute("SELECT model, item, butlovchi, miqdor FROM butlovchi_qoida")
+    out = {}
+    for model, item, nomi, miqdor in cur.fetchall():
+        out.setdefault((model or "", item), {})[nomi] = miqdor
+    return out
+
+
+def butlovchi_needs(cur, targets, rules=None):
+    """targets: [(oid, model, item, qty)] -> {butlovchi: jami kerak}. Modelga maxsus qoida bo'lsa - o'shani oladi."""
+    rules = butlovchi_rules(cur) if rules is None else rules
+    need = {}
+    for _, model, item, qty in targets:
+        per = rules.get((model, item)) or rules.get(("", item)) or {}
+        for nomi, m in per.items():
+            if m and qty:
+                need[nomi] = need.get(nomi, 0) + m * qty
+    return need
+
+
+def butlovchi_stock(cur):
+    cur.execute("SELECT nomi, soni FROM butlovchi ORDER BY nomi")
+    return dict(cur.fetchall())
+
+
+def butlovchi_unshipped_rows(cur, guruh_id):
+    cur.execute(
+        "SELECT id, model, item, amount, mod_type FROM orders "
+        "WHERE guruh_id = ? AND status = 'kutilmoqda' AND chiqdi_at IS NULL",
+        (guruh_id,),
+    )
+    return cur.fetchall()
+
+
+def butlovchi_shortage(cur, rows):
+    """rows: [(id, model, item, amount, mod_type)] -> [(nomi, kerak, bor)] - faqat nazoratdagilar."""
+    if not rows:
+        return []
+    need = butlovchi_needs(cur, _group_targets(cur, rows))
+    stock = butlovchi_stock(cur)
+    return [(n, k, stock[n]) for n, k in sorted(need.items()) if n in stock and stock[n] < k]
+
+
+def butlovchi_block_text(guruh_id, short):
+    lines = [f"⛔ №{guruh_id} ni chiqarib bo'lmaydi — butlovchi yetmaydi:"]
+    for n, k, b in short:
+        lines.append(f"• {n}: kerak {k}, omborda {b}")
+    lines.append("\nAgar kelgan bo'lsa, avval kirim qiling, keyin qayta bosing:")
+    lines += [f"/butkirim {n} {k - b}" for n, k, b in short]
+    return "\n".join(lines)
+
+
+def butlovchi_consume(cur, guruh_id, rows, user_name):
+    """Nazoratdagi butlovchilarni ayiradi va yozib qo'yadi (qaytarish uchun). Qaytaradi: matn qatorlari."""
+    if not rows:
+        return []
+    need = butlovchi_needs(cur, _group_targets(cur, rows))
+    stock = butlovchi_stock(cur)
+    now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+    out = []
+    for nomi, k in sorted(need.items()):
+        if nomi not in stock:
+            continue
+        bor = stock[nomi]
+        olindi = min(k, max(bor, 0))
+        cur.execute("UPDATE butlovchi SET soni = ? WHERE nomi = ?", (bor - olindi, nomi))
+        cur.execute(
+            "INSERT INTO butlovchi_harakat (nomi, soni, turi, guruh_id, user_name, created_at) "
+            "VALUES (?, ?, 'sarf', ?, ?, ?)",
+            (nomi, olindi, guruh_id, user_name, now),
+        )
+        warn = f" ⚠️ {k - olindi} ta yetmadi!" if olindi < k else ""
+        out.append(f"• {nomi}: -{olindi} (qoldi {bor - olindi}){warn}")
+    return out
+
+
+def butlovchi_restore(cur, guruh_id, user_name):
+    """Shu buyurtma uchun ayirilgan butlovchilarni qaytaradi. Qaytaradi: matn qatorlari."""
+    cur.execute(
+        "SELECT nomi, SUM(CASE WHEN turi = 'sarf' THEN soni WHEN turi = 'qaytdi' THEN -soni ELSE 0 END) "
+        "FROM butlovchi_harakat WHERE guruh_id = ? GROUP BY nomi",
+        (guruh_id,),
+    )
+    now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+    out = []
+    for nomi, net in cur.fetchall():
+        if not net or net <= 0:
+            continue
+        cur.execute("UPDATE butlovchi SET soni = soni + ? WHERE nomi = ?", (net, nomi))
+        cur.execute(
+            "INSERT INTO butlovchi_harakat (nomi, soni, turi, guruh_id, user_name, created_at) "
+            "VALUES (?, ?, 'qaytdi', ?, ?, ?)",
+            (nomi, net, guruh_id, user_name, now),
+        )
+        out.append(f"{nomi} +{net}")
+    return out
+
+
+def butlovchi_pending_need(cur):
+    """Hali ombordan chiqmagan kutilayotgan buyurtmalar uchun kerak bo'ladigan butlovchilar."""
+    cur.execute(
+        "SELECT guruh_id, id, model, item, amount, mod_type FROM orders "
+        "WHERE status = 'kutilmoqda' AND chiqdi_at IS NULL ORDER BY guruh_id"
+    )
+    by_g = {}
+    for g, oid, m, it, a, mt in cur.fetchall():
+        by_g.setdefault(g, []).append((oid, m, it, a, mt))
+    rules = butlovchi_rules(cur)
+    total = {}
+    for rows in by_g.values():
+        for n, k in butlovchi_needs(cur, _group_targets(cur, rows), rules).items():
+            total[n] = total.get(n, 0) + k
+    return total
+
+
+def butlovchi_known_names(cur):
+    names = set(butlovchi_stock(cur))
+    cur.execute("SELECT DISTINCT butlovchi FROM butlovchi_qoida")
+    names |= {r[0] for r in cur.fetchall()}
+    return names
+
+
+def butlovchi_nazorat_lines(cur):
+    stock = butlovchi_stock(cur)
+    if not stock:
+        return []
+    need = butlovchi_pending_need(cur)
+    out = []
+    for n, b in sorted(stock.items()):
+        k = need.get(n, 0)
+        if b < k:
+            out.append(f"   {n}: bor {b}, buyurtmalarga {k} kerak (yetmaydi {k - b})")
+        elif b == 0:
+            out.append(f"   {n}: tugagan (0)")
+    return out
+
+
+def _but_parse_line(text):
+    """'karkas 90 10' -> ('karkas 90', 10) yoki None."""
+    parts = text.replace(",", " ").split()
+    if len(parts) < 2 or not parts[-1].lstrip("-").isdigit():
+        return None
+    return but_norm(" ".join(parts[:-1])), int(parts[-1])
+
+
+async def butkirim(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not (is_owner(update) or can_kirim(update)):
+        await deny_access(update)
+        return
+    text = (update.message.text or "").strip()
+    lines = text.split("\n")
+    first = lines[0].split(None, 1)
+    items = ([first[1]] if len(first) > 1 else []) + [l for l in lines[1:] if l.strip()]
+    if not items:
+        conn = get_conn()
+        names = sorted(butlovchi_known_names(conn.cursor()))
+        conn.close()
+        await update.message.reply_text(
+            "🛏 Butlovchi kirim.\nFoydalanish: /butkirim <nomi> <soni>\nMisol: /butkirim karkas 90 10\n\n"
+            "Bir nechtasini birdan:\n/butkirim\npoddon 90 10\nkarkas 90 10\nmexanizm 10\n\n"
+            "Nomlar: " + (", ".join(names) or "yo'q")
+        )
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    known = butlovchi_known_names(cur)
+    user = update.effective_user
+    user_name = user.full_name if user else "noma'lum"
+    now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+    out, bad = [], []
+    for ln in items:
+        p = _but_parse_line(ln)
+        if p is None or p[1] <= 0:
+            bad.append(f"❓ tushunilmadi: {ln}")
+            continue
+        nomi, soni = p
+        if nomi not in known:
+            bad.append(f"❓ '{nomi}' degan butlovchi yo'q.")
+            continue
+        cur.execute(
+            "INSERT INTO butlovchi (nomi, soni) VALUES (?, ?) "
+            "ON CONFLICT(nomi) DO UPDATE SET soni = soni + excluded.soni",
+            (nomi, soni),
+        )
+        cur.execute(
+            "INSERT INTO butlovchi_harakat (nomi, soni, turi, guruh_id, user_name, created_at) "
+            "VALUES (?, ?, 'kirim', NULL, ?, ?)",
+            (nomi, soni, user_name, now),
+        )
+        cur.execute("SELECT soni FROM butlovchi WHERE nomi = ?", (nomi,))
+        out.append(f"• {nomi}: +{soni} → {cur.fetchone()[0]} ta")
+    conn.commit()
+    conn.close()
+    msg = []
+    if out:
+        msg += ["📥 Butlovchi kirim qilindi:"] + out
+    if bad:
+        msg += [""] + bad + ["Bor nomlar: " + ", ".join(sorted(known))]
+    await update.message.reply_text("\n".join(msg))
+
+
+async def buttuzatish(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await deny_access(update)
+        return
+    p = _but_parse_line(" ".join(context.args or []))
+    if p is None or p[1] < 0:
+        await update.message.reply_text(
+            "Butlovchi sonini aniq qilib qo'yadi (sanoqdan keyin).\n"
+            "Foydalanish: /buttuzatish <nomi> <haqiqiy soni>\nMisol: /buttuzatish karkas 90 7"
+        )
+        return
+    nomi, soni = p
+    conn = get_conn()
+    cur = conn.cursor()
+    if nomi not in butlovchi_known_names(cur):
+        conn.close()
+        await update.message.reply_text(f"'{nomi}' degan butlovchi yo'q.")
+        return
+    old = butlovchi_stock(cur).get(nomi, 0)
+    cur.execute(
+        "INSERT INTO butlovchi (nomi, soni) VALUES (?, ?) ON CONFLICT(nomi) DO UPDATE SET soni = excluded.soni",
+        (nomi, soni),
+    )
+    user = update.effective_user
+    cur.execute(
+        "INSERT INTO butlovchi_harakat (nomi, soni, turi, guruh_id, user_name, created_at) "
+        "VALUES (?, ?, 'tuzatish', NULL, ?, ?)",
+        (nomi, soni - old, user.full_name if user else "", datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")),
+    )
+    conn.commit()
+    conn.close()
+    await update.message.reply_text(f"✏️ {nomi}: {old} → {soni} ta.")
+
+
+async def butqoida(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await deny_access(update)
+        return
+    args = context.args or []
+    conn = get_conn()
+    cur = conn.cursor()
+    if not args:
+        rules = butlovchi_rules(cur)
+        conn.close()
+        lines = ["🛏 Qaysi mahsulotga qanday butlovchi ketadi:"]
+        for (model, item), per in sorted(rules.items()):
+            who = f"{model} {item}" if model else f"{item} (hamma modellar)"
+            lines.append(f"• {who}: " + ", ".join(f"{n} {m}" for n, m in sorted(per.items())))
+        lines += [
+            "",
+            "Qo'shish/o'zgartirish: /butqoida <detal> <butlovchi nomi> <soni>",
+            "Misol: /butqoida shkaf truba 1",
+            "Faqat bitta model uchun: /butqoida laura/shkaf truba 2",
+            "O'chirish: /butqoida shkaf truba 0",
+        ]
+        await update.message.reply_text("\n".join(lines))
+        return
+    if len(args) < 3 or not args[-1].isdigit():
+        conn.close()
+        await update.message.reply_text("Misol: /butqoida shkaf truba 1")
+        return
+    target = args[0].lower()
+    model, item = (target.split("/", 1) if "/" in target else ("", target))
+    nomi = but_norm(" ".join(args[1:-1]))
+    soni = int(args[-1])
+    cur.execute("SELECT 1 FROM products WHERE item = ? AND (? = '' OR model = ?) LIMIT 1", (item, model, model))
+    if cur.fetchone() is None:
+        conn.close()
+        await update.message.reply_text(f"'{target}' degan detal topilmadi.")
+        return
+    if soni == 0:
+        cur.execute("DELETE FROM butlovchi_qoida WHERE model = ? AND item = ? AND butlovchi = ?", (model, item, nomi))
+        msg = f"🗑 {target}: {nomi} olib tashlandi."
+    else:
+        cur.execute(
+            "INSERT INTO butlovchi_qoida (model, item, butlovchi, miqdor) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(model, item, butlovchi) DO UPDATE SET miqdor = excluded.miqdor",
+            (model, item, nomi, soni),
+        )
+        msg = (f"✅ {target}: {nomi} {soni} ta.\n"
+               f"Nazorat {nomi} birinchi marta kirim qilingandan keyin boshlanadi: /butkirim {nomi} <soni>")
+    conn.commit()
+    conn.close()
+    await update.message.reply_text(msg)
+
+
+async def butqoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not (is_owner(update) or can_kirim(update)):
+        await deny_access(update)
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    stock = butlovchi_stock(cur)
+    names = sorted(butlovchi_known_names(cur))
+    need = butlovchi_pending_need(cur)
+    since = (datetime.now(TASHKENT_TZ) - timedelta(days=30)).isoformat(timespec="seconds")
+    cur.execute(
+        "SELECT nomi, SUM(CASE WHEN turi = 'sarf' THEN soni WHEN turi = 'qaytdi' THEN -soni ELSE 0 END) "
+        "FROM butlovchi_harakat WHERE created_at >= ? GROUP BY nomi",
+        (since,),
+    )
+    sarf30 = dict(cur.fetchall())
+    month = datetime.now(TASHKENT_TZ).strftime("%Y-%m")
+    cur.execute(
+        "SELECT nomi, SUM(CASE WHEN turi = 'sarf' THEN soni WHEN turi = 'qaytdi' THEN -soni ELSE 0 END) "
+        "FROM butlovchi_harakat WHERE substr(created_at, 1, 7) = ? GROUP BY nomi",
+        (month,),
+    )
+    sarf_oy = dict(cur.fetchall())
+    rules = butlovchi_rules(cur)
+    cur.execute("SELECT item, COALESCE(SUM(quantity),0) FROM products GROUP BY item")
+    tayyor = dict(cur.fetchall())
+    conn.close()
+
+    lines = ["🛏 Butlovchilar qoldig'i:"]
+    for n in names:
+        if n not in stock:
+            lines.append(f"• {n}: hali kirim qilinmagan (nazorat yo'q)")
+            continue
+        b, k = stock[n], need.get(n, 0)
+        row = f"• {n}: {b} ta"
+        if k:
+            row += f" | buyurtmalarga {k} kerak → {'yetadi' if b >= k else f'⚠️ {k - b} ta yetmaydi'}"
+        lines.append(row)
+        s30, so = sarf30.get(n, 0), sarf_oy.get(n, 0)
+        if s30 or so:
+            extra = f"   bu oy {so} ta ketdi, 30 kunda {s30} ta"
+            if s30 > 0:
+                extra += f" → taxminan {int(b / (s30 / 30))} kunga yetadi"
+            lines.append(extra)
+
+    # Nechta mahsulot to'liq chiqa oladi (faqat umumiy qoidalar bo'yicha)
+    cap_lines = []
+    for (model, item), per in sorted(rules.items()):
+        if model:
+            continue
+        tracked = {n: m for n, m in per.items() if n in stock and m}
+        if not tracked:
+            continue
+        limit = min(stock[n] // m for n, m in tracked.items())
+        bottleneck = min(tracked, key=lambda n: stock[n] // tracked[n])
+        have = tayyor.get(item, 0)
+        untracked = sorted(n for n, m in per.items() if m and n not in stock)
+        cap_lines.append(
+            f"• {item}: omborda {have} ta, butlovchi {limit} tasiga yetadi"
+            + (f" (kam: {bottleneck})" if limit < have else "")
+            + (f"\n   ({', '.join(untracked)} hali kirim qilinmagan — hisobga olinmadi)" if untracked else "")
+        )
+    if cap_lines:
+        lines += ["", "📦 Nechta to'liq chiqa oladi:"] + cap_lines
+        lines.append("(mexanizm kabi umumiy narsa bir nechta detalga ketsa, har biri alohida hisoblangan)")
+    lines += ["", "Kirim: /butkirim <nomi> <soni>   Tarix: /buttarix"]
+    await update.message.reply_text("\n".join(lines))
+
+
+async def buttarix(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not (is_owner(update) or can_kirim(update)):
+        await deny_access(update)
+        return
+    nomi = but_norm(" ".join(context.args or []))
+    conn = get_conn()
+    cur = conn.cursor()
+    if nomi:
+        cur.execute(
+            "SELECT nomi, soni, turi, guruh_id, user_name, created_at FROM butlovchi_harakat "
+            "WHERE nomi = ? ORDER BY id DESC LIMIT 25", (nomi,))
+    else:
+        cur.execute(
+            "SELECT nomi, soni, turi, guruh_id, user_name, created_at FROM butlovchi_harakat ORDER BY id DESC LIMIT 25")
+    rows = cur.fetchall()
+    conn.close()
+    if not rows:
+        await update.message.reply_text("Hali harakat yo'q.")
+        return
+    icon = {"kirim": "📥 +", "sarf": "📤 -", "qaytdi": "↩️ +", "tuzatish": "✏️ "}
+    lines = ["🛏 Butlovchi harakati (oxirgi 25):"]
+    for n, s, t, g, u, ca in rows:
+        sign = icon.get(t, t)
+        if t == "tuzatish" and s > 0:
+            sign += "+"
+        lines.append(f"{ca[:16].replace('T', ' ')} {sign}{s} {n}" + (f" (№{g})" if g else "") + (f" — {u}" if u else ""))
+    await update.message.reply_text("\n".join(lines))
+
+
 def chiqdi_group_core(guruh_id: int, user) -> str:
     """Buyurtma mebelini ombordan ayiradi (pul yozmaydi) va 'yo'lda' deb belgilaydi."""
     conn = get_conn()
@@ -11500,6 +11953,10 @@ def chiqdi_group_core(guruh_id: int, user) -> str:
         if st[0] != "kutilmoqda":
             return f"№{guruh_id} allaqachon '{st[0]}' holatida."
         return f"№{guruh_id} allaqachon ombordan chiqqan (🚚 yo'lda)."
+    short = butlovchi_shortage(cur, rows)
+    if short:
+        conn.close()
+        return butlovchi_block_text(guruh_id, short)
     user_name = user.full_name if user else "noma'lum"
     user_id = user.id if user else None
     now = datetime.now().isoformat(timespec="seconds")
@@ -11513,6 +11970,7 @@ def chiqdi_group_core(guruh_id: int, user) -> str:
     ).items():
         excluded_by_model.setdefault(extra_model, set()).update(extra_items)
 
+    but_lines = butlovchi_consume(cur, guruh_id, rows, user_name)
     lines_out = []
     for oid, model, item, amount, mod_type in rows:
         excluded_items = excluded_by_model.get(model, set()) if item is None else None
@@ -11532,6 +11990,7 @@ def chiqdi_group_core(guruh_id: int, user) -> str:
     return (
         f"📦 {order_label(guruh_id, tr[0] if tr else None)} ombordan chiqdi ({user_name}).\n"
         "Zaxiradan ayrildi:\n" + "\n".join(lines_out)
+        + ("\n🛏 Butlovchi:\n" + "\n".join(but_lines) if but_lines else "")
         + "\n\n🚚 Endi 'yo'lda'. O'rnatilgach ustanovchi '✅ topshirildi' ni bosadi - "
         "ombordan qayta ayrilmaydi, faqat ishchi puli va to'lov yoziladi."
     )
@@ -11920,6 +12379,7 @@ def qaytdi_group_core(guruh_id: int, user) -> str:
         restored.append(f"• {m} {it}: +{qty}")
     ids = [r[0] for r in rows]
     spinka_back = spinka_restore_orders(cur, ids)
+    but_back = butlovchi_restore(cur, guruh_id, user_name)
     cur.execute(f"UPDATE orders SET chiqdi_at = NULL WHERE id IN ({','.join('?' for _ in ids)})", ids)
     conn.commit()
     conn.close()
@@ -11929,6 +12389,8 @@ def qaytdi_group_core(guruh_id: int, user) -> str:
         lines.extend(restored)
     if spinka_back:
         lines.append("🔨 Spinkali son qaytarildi: " + ", ".join(f"{m} {i} +{a}" for m, i, a in spinka_back))
+    if but_back:
+        lines.append("🛏 Butlovchi qaytdi: " + ", ".join(but_back))
     return "\n".join(lines)
 
 
@@ -12237,6 +12699,11 @@ async def orddone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     conn = get_conn()
     cur = conn.cursor()
+    short = butlovchi_shortage(cur, butlovchi_unshipped_rows(cur, guruh_id))
+    if short:
+        conn.close()
+        await query.edit_message_text(butlovchi_block_text(guruh_id, short))
+        return
     cur.execute("SELECT dastavka FROM orders WHERE guruh_id = ? LIMIT 1", (guruh_id,))
     row = cur.fetchone()
     is_dastavka = bool(row and row[0])
@@ -12905,6 +13372,8 @@ async def bajarildi_group_core(guruh_id: int, user, worker: str = None) -> str:
     ).items():
         excluded_by_model.setdefault(extra_model, set()).update(extra_items)
 
+    unshipped = [(oid, m, it, a, mt) for oid, m, it, a, mt, _ in rows if not chiqdi_map.get(oid)]
+    but_lines = butlovchi_consume(cur, guruh_id, unshipped, user_name)
     all_result_lines = []
     total_payment = 0
     missing_rates = []
@@ -12934,6 +13403,9 @@ async def bajarildi_group_core(guruh_id: int, user, worker: str = None) -> str:
 
     lines = [f"✅ №{guruh_id} buyurtma bajarildi deb belgilandi.", "Zaxiradan chiqarildi:"]
     lines.extend(all_result_lines)
+    if but_lines:
+        lines.append("🛏 Butlovchi:")
+        lines.extend(but_lines)
     if used_xom:
         lines.append(
             "\n🧵 Oyna/xomashyo: " + ", ".join(sorted(used_xom))
@@ -14312,6 +14784,11 @@ def main():
     app.add_handler(CommandHandler("komplekttarkibi", komplekttarkibi))
     app.add_handler(CommandHandler("xomkirim", xomkirim))
     app.add_handler(CommandHandler("xomqoldiq", xomqoldiq))
+    app.add_handler(CommandHandler("butkirim", butkirim))
+    app.add_handler(CommandHandler("butqoldiq", butqoldiq))
+    app.add_handler(CommandHandler("buttuzatish", buttuzatish))
+    app.add_handler(CommandHandler("butqoida", butqoida))
+    app.add_handler(CommandHandler("buttarix", buttarix))
     app.add_handler(CommandHandler("xomtarkibi", xomtarkibi))
     app.add_handler(CommandHandler("xommodeltarkibi", xommodeltarkibi))
     app.add_handler(CommandHandler("xomtarkibiochirish", xomtarkibiochirish))
