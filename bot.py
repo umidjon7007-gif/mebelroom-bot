@@ -2571,7 +2571,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-17 (75) | 🔩 Furnituralar tugmasi, kam qolganda ogohlantirish"
+BOT_VERSION = "2026-12-17 (76) | ruchkalar: model bo'yicha furnitura, /furyukla jadvaldan"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -11584,7 +11584,8 @@ def butlovchi_needs(cur, targets, rules=None):
     rules = butlovchi_rules(cur) if rules is None else rules
     need = {}
     for _, model, item, qty in targets:
-        per = rules.get((model, item)) or rules.get(("", item)) or {}
+        per = dict(rules.get(("", item)) or {})
+        per.update(rules.get((model, item)) or {})
         for nomi, m in per.items():
             if m and qty:
                 need[nomi] = need.get(nomi, 0) + m * qty
@@ -11749,6 +11750,7 @@ async def butkirim(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if nomi not in known:
             bad.append(f"❓ '{nomi}' degan furnitura yo'q.")
             continue
+        fur_ensure(cur, nomi)
         cur.execute(
             "INSERT INTO butlovchi (nomi, soni) VALUES (?, ?) "
             "ON CONFLICT(nomi) DO UPDATE SET soni = soni + excluded.soni",
@@ -11790,6 +11792,7 @@ async def buttuzatish(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"'{nomi}' degan furnitura yo'q.")
         return
     old = butlovchi_stock(cur).get(nomi, 0)
+    fur_ensure(cur, nomi)
     cur.execute(
         "INSERT INTO butlovchi (nomi, soni) VALUES (?, ?) ON CONFLICT(nomi) DO UPDATE SET soni = excluded.soni",
         (nomi, soni),
@@ -11996,7 +11999,20 @@ def fur_recipient_ids():
 def fur_min(cur, nomi):
     cur.execute("SELECT min_soni FROM butlovchi WHERE nomi = ?", (nomi,))
     r = cur.fetchone()
-    return r[0] if r and r[0] is not None else 10
+    if r and r[0] is not None:
+        return r[0]
+    cur.execute("SELECT value FROM settings WHERE key = ?", (f"furmin:{nomi}",))
+    r = cur.fetchone()
+    if r and str(r[0]).isdigit():
+        return int(r[0])
+    return 30 if "ruchka" in nomi else 10
+
+
+def fur_ensure(cur, nomi):
+    """Furnitura qatori yo'q bo'lsa - to'g'ri chegara bilan yaratadi (soni keyingi buyruqda yoziladi)."""
+    cur.execute("SELECT 1 FROM butlovchi WHERE nomi = ?", (nomi,))
+    if cur.fetchone() is None:
+        cur.execute("INSERT INTO butlovchi (nomi, soni, min_soni) VALUES (?, 0, ?)", (nomi, fur_min(cur, nomi)))
 
 
 def fur_low_lines(cur):
@@ -12064,6 +12080,19 @@ def fur_home_view():
     low = fur_low_lines(cur)
     conn.close()
     rows = [[InlineKeyboardButton(f"{FUR_ITEM_LABEL.get(i, i)} uchun", callback_data=f"fur:g:{i}")] for i in items]
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT DISTINCT model FROM butlovchi_qoida WHERE model != '' ORDER BY model")
+    models = [r[0] for r in cur.fetchall()]
+    conn.close()
+    mrow = []
+    for m in models:
+        mrow.append(InlineKeyboardButton(f"🏷 {m.capitalize()}", callback_data=f"fur:g:@{m}"))
+        if len(mrow) == 3:
+            rows.append(mrow)
+            mrow = []
+    if mrow:
+        rows.append(mrow)
     rows.append([InlineKeyboardButton("📊 Hammasining qoldig'i", callback_data="fur:all")])
     rows.append([InlineKeyboardButton("➕ Yangi furnitura qo'shish", callback_data="fur:new")])
     text = "🔩 Furnituralar — qaysi mahsulot uchun?"
@@ -12072,7 +12101,35 @@ def fur_home_view():
     return text, InlineKeyboardMarkup(rows)
 
 
+def fur_model_view(model):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT butlovchi, item, miqdor FROM butlovchi_qoida WHERE model = ? ORDER BY butlovchi, item", (model,))
+    per = {}
+    for n, it, m in cur.fetchall():
+        per.setdefault(n, []).append(f"{it} {m}")
+    cur.execute("SELECT nomi, soni, COALESCE(min_soni, 10) FROM butlovchi")
+    st = {n: (s, mn) for n, s, mn in cur.fetchall()}
+    conn.close()
+    lines = [f"🏷 {model.capitalize()} furniturasi (1 donasiga):"]
+    rows = []
+    for n, parts in per.items():
+        lines.append(f"• {n}: " + ", ".join(parts))
+        if n in st:
+            s, mn = st[n]
+            mark = " ⛔" if s <= 0 else (" ⚠️" if s <= mn else "")
+            label = f"{n} — {s} ta{mark}"
+        else:
+            label = f"{n} — kiritilmagan"
+        rows.append([InlineKeyboardButton(label, callback_data=f"fur:n:@{model}:{n}"[:64])])
+    rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="fur:home")])
+    lines.append("\nSonini o'zgartirish uchun bosing.")
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
 def fur_group_view(item):
+    if item.startswith("@"):
+        return fur_model_view(item[1:])
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("SELECT butlovchi, miqdor FROM butlovchi_qoida WHERE model = '' AND item = ? ORDER BY butlovchi", (item,))
@@ -12110,6 +12167,88 @@ def fur_name_view(item, nomi):
         [InlineKeyboardButton("⬅️ Orqaga", callback_data=f"fur:g:{item}")],
     ]
     return f"🔩 {nomi} — {holat}", InlineKeyboardMarkup(rows)
+
+
+async def furyukla(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Jadvaldan: 'nomi | model | shkaf 3, kamod 4 | ombordagi soni | chegara' qatorlari."""
+    if not is_owner(update):
+        await deny_access(update)
+        return
+    lines = [l.strip() for l in (update.message.text or "").split("\n")[1:] if l.strip()]
+    if not lines:
+        await update.message.reply_text(
+            "Ruchka jadvalidagi yashil katak matnini shu yerga yuboring.\n"
+            "Qator ko'rinishi: laura ruchka | laura | shkaf 3, kamod 4 | 120 | 30"
+        )
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT model, item FROM products")
+    prod = {}
+    for m, it in cur.fetchall():
+        prod.setdefault(m, set()).add(it)
+    user = update.effective_user
+    uname = user.full_name if user else ""
+    now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+    ok, warn = [], []
+    for ln in lines:
+        parts = [p.strip() for p in ln.split("|")]
+        if len(parts) != 5:
+            warn.append(f"❓ tushunilmadi: {ln}")
+            continue
+        nomi, model, items_txt, ombor_txt, min_txt = parts
+        nomi, model = but_norm(nomi), model.lower().strip()
+        if model not in prod:
+            warn.append(f"❓ '{model}' degan model yo'q: {ln}")
+            continue
+        pairs = []
+        for chunk in [c.strip() for c in items_txt.split(",") if c.strip()]:
+            w = chunk.split()
+            if len(w) < 2 or not w[-1].isdigit():
+                warn.append(f"❓ {nomi}: '{chunk}' tushunilmadi")
+                continue
+            it, n = " ".join(w[:-1]).lower(), int(w[-1])
+            targets = [it] if it in prod[model] else sorted(x for x in prod[model] if x.startswith(it + " "))
+            if not targets:
+                warn.append(f"⚠️ {model}da '{it}' yo'q — o'tkazib yuborildi")
+                continue
+            pairs += [(t, n) for t in targets]
+        if not pairs:
+            continue
+        cur.execute("DELETE FROM butlovchi_qoida WHERE butlovchi = ? AND model = ?", (nomi, model))
+        for it, n in pairs:
+            cur.execute(
+                "INSERT OR REPLACE INTO butlovchi_qoida (model, item, butlovchi, miqdor) VALUES (?, ?, ?, ?)",
+                (model, it, nomi, n),
+            )
+        mn = int(min_txt) if min_txt.isdigit() else 30
+        cur.execute("UPDATE butlovchi SET min_soni = ? WHERE nomi = ?", (mn, nomi))
+        if cur.rowcount == 0:
+            cur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (f"furmin:{nomi}", str(mn)))
+        ombor = int(ombor_txt) if ombor_txt.isdigit() else 0
+        stock_note = "ombor kiritilmagan"
+        if ombor > 0:
+            old = butlovchi_stock(cur).get(nomi, 0)
+            fur_ensure(cur, nomi)
+            cur.execute("UPDATE butlovchi SET soni = ? WHERE nomi = ?", (ombor, nomi))
+            cur.execute(
+                "INSERT INTO butlovchi_harakat (nomi, soni, turi, guruh_id, user_name, created_at) "
+                "VALUES (?, ?, 'tuzatish', NULL, ?, ?)",
+                (nomi, ombor - old, uname, now),
+            )
+            stock_note = f"omborda {ombor} ta"
+        elif nomi in butlovchi_stock(cur):
+            stock_note = f"omborda {butlovchi_stock(cur)[nomi]} ta (o'zgarmadi)"
+        ok.append(f"✅ {nomi}: " + ", ".join(f"{it} {n}" for it, n in pairs) + f" | {stock_note} | chegara {mn}")
+    conn.commit()
+    conn.close()
+    msg = ["🔩 Furnitura jadvali yuklandi:"] + ok if ok else ["Hech narsa yuklanmadi."]
+    if warn:
+        msg += [""] + warn
+    if any("ombor kiritilmagan" in x for x in ok):
+        msg += ["", "ℹ️ Ombordagi soni kiritilmaganlar hali nazorat qilinmaydi (sotuv to'xtamaydi).",
+                "Sonini 🔩 Furnituralar → 🏷 model → ✏️ Sanadim orqali kiritasiz."]
+    await update.message.reply_text("\n".join(msg))
 
 
 async def furnitura_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -12242,15 +12381,14 @@ async def fur_text(update, context, awaiting, text):
         msg = (f"✅ {FUR_ITEM_LABEL.get(item, item)} uchun yangi furnitura: {nomi} — {n} ta.\n"
                "Endi omborda nechta borligini kiriting (✏️ Sanadim).")
     elif awaiting == "fur_min":
-        cur.execute(
-            "INSERT INTO butlovchi (nomi, soni, min_soni) VALUES (?, 0, ?) "
-            "ON CONFLICT(nomi) DO UPDATE SET min_soni = excluded.min_soni",
-            (nomi, n),
-        )
+        cur.execute("UPDATE butlovchi SET min_soni = ? WHERE nomi = ?", (n, nomi))
+        if cur.rowcount == 0:  # hali kirim qilinmagan - nazoratni boshlamasdan chegarani eslab qolamiz
+            cur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (f"furmin:{nomi}", str(n)))
         msg = f"⚙️ {nomi}: {n} ta qolganda ogohlantiradi."
     else:
         old = butlovchi_stock(cur).get(nomi, 0)
         new = old + n if awaiting == "fur_kirim" else n
+        fur_ensure(cur, nomi)
         cur.execute(
             "INSERT INTO butlovchi (nomi, soni) VALUES (?, ?) ON CONFLICT(nomi) DO UPDATE SET soni = excluded.soni",
             (nomi, new),
@@ -15096,6 +15234,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['ishchilar']}$"), ishchilar_button))
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['furnitura']}$"), furnitura_button))
     app.add_handler(CallbackQueryHandler(fur_callback, pattern=r"^fur:"))
+    app.add_handler(CommandHandler("furyukla", furyukla))
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['mijoz_puli']}$"), mijoz_puli_button))
     app.add_handler(CallbackQueryHandler(wk_callback, pattern=r"^wk:"))
     app.add_handler(MessageHandler(filters.Regex(f"^{FINISH_BUTTON}$"), tayyor_button))
