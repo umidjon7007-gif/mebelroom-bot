@@ -596,6 +596,9 @@ def init_db():
         )
         """
     )
+    cur.execute("PRAGMA table_info(butlovchi)")
+    if "min_soni" not in {r[1] for r in cur.fetchall()}:
+        cur.execute("ALTER TABLE butlovchi ADD COLUMN min_soni INTEGER NOT NULL DEFAULT 10")
     cur.execute("SELECT value FROM settings WHERE key = 'butlovchi_seeded'")
     if cur.fetchone() is None:
         for it, nomi in [("krovat", "poddon 90"), ("krovat", "karkas 90"), ("krovat", "mexanizm"),
@@ -818,6 +821,7 @@ MENU_BUTTONS = {
     "oyna": "🪟 Oyna",
     "ishchilar": "👷 Ishchilar",
     "mijoz_puli": "💰 Mijoz puli",
+    "furnitura": "🔩 Furnituralar",
 }
 
 MAIN_MENU = ReplyKeyboardMarkup(
@@ -841,7 +845,8 @@ OWNER_MENU = ReplyKeyboardMarkup(
         [MENU_BUTTONS["yangi_buyurtma"], MENU_BUTTONS["buyurtmalar"]],
         [MENU_BUTTONS["mijozlar"], MENU_BUTTONS["spinka"]],
         [MENU_BUTTONS["oyna"], MENU_BUTTONS["tayyor_modellar"]],
-        [MENU_BUTTONS["ishchilar"], MENU_BUTTONS["yordam"]],
+        [MENU_BUTTONS["ishchilar"], MENU_BUTTONS["furnitura"]],
+        [MENU_BUTTONS["yordam"]],
     ],
     resize_keyboard=True,
     is_persistent=True,
@@ -882,8 +887,21 @@ def menu_for(update) -> ReplyKeyboardMarkup:
     try:
         if OWNER_ID is not None and update.effective_user and update.effective_user.id == OWNER_ID:
             return OWNER_MENU
-        if is_ustanovchi(get_linked_worker(update)):
+        w = get_linked_worker(update)
+        fur_ok = bool(w) and w.lower() in fur_allowed_names()
+        if is_ustanovchi(w):
+            if fur_ok:
+                return ReplyKeyboardMarkup(
+                    USTANOVCHI_MENU.keyboard[:-1]
+                    + ((MENU_BUTTONS["mijoz_puli"], MENU_BUTTONS["furnitura"]), (MENU_BUTTONS["yordam"],)),
+                    resize_keyboard=True, is_persistent=True,
+                )
             return USTANOVCHI_MENU
+        if fur_ok:
+            return ReplyKeyboardMarkup(
+                MAIN_MENU.keyboard[:-1] + ((MENU_BUTTONS["furnitura"], MENU_BUTTONS["yordam"]),),
+                resize_keyboard=True, is_persistent=True,
+            )
     except Exception:
         pass
     return MAIN_MENU
@@ -2393,6 +2411,10 @@ async def handle_awaiting_text(update: Update, context: ContextTypes.DEFAULT_TYP
         await chala_text(update, context, awaiting, text)
         return
 
+    if awaiting in ("fur_kirim", "fur_sanoq", "fur_min", "fur_newname", "fur_newqty"):
+        await fur_text(update, context, awaiting, text)
+        return
+
     if awaiting in ("mij_tolov", "mij_qarz"):
         await mijoz_text(update, context, awaiting, text)
         return
@@ -2549,7 +2571,7 @@ async def qoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await modellar(update, context)
 
 
-BOT_VERSION = "2026-12-17 (74) | butlovchilar: poddon/karkas/mexanizm buyurtma chiqqanda ayiriladi"
+BOT_VERSION = "2026-12-17 (75) | 🔩 Furnituralar tugmasi, kam qolganda ogohlantirish"
 
 KOMPLEKT_ITEMS = ["shkaf", "krovat", "tumba", "kamod", "parta"]
 
@@ -9911,7 +9933,7 @@ async def build_nazorat():
     but_warn = butlovchi_nazorat_lines(cur)
     if but_warn:
         problems += 1
-        lines += ["", "🛏 Butlovchi yetmaydi:"] + but_warn + ["   (batafsil: /butqoldiq)"]
+        lines += ["", "🔩 Furnitura:"] + but_warn
     cur.execute(
         "SELECT worker, model, item, SUM(amount), SUM(total) FROM work_log WHERE turi = 'upakovka' "
         "AND substr(created_at, 1, 10) = ? GROUP BY worker, model, item ORDER BY worker",
@@ -10354,7 +10376,7 @@ async def topshirilganibekor(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if spinka_restored:
         lines.append("🔨 Spinkali son qaytarildi: " + ", ".join(f"{m} {i} +{a}" for m, i, a in spinka_restored))
     if but_back:
-        lines.append("🛏 Butlovchi qaytdi: " + ", ".join(but_back))
+        lines.append("🔩 Furnitura qaytdi: " + ", ".join(but_back))
     if work_rows:
         lines.append("\n⚠️ Ishchi puli yozuvlari bekor qilindi:")
         for worker, total, paid in work_rows:
@@ -10464,7 +10486,7 @@ async def buyurtmaochirish(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if spinka_restored:
         lines.append("🔨 Spinkali son qaytarildi: " + ", ".join(f"{m} {i} +{a}" for m, i, a in spinka_restored))
     if but_back:
-        lines.append("🛏 Butlovchi qaytdi: " + ", ".join(but_back))
+        lines.append("🔩 Furnitura qaytdi: " + ", ".join(but_back))
     if work_rows:
         lines.append("\n⚠️ Ishchi puli yozuvlari ham o'chirildi:")
         for worker, total, paid in work_rows:
@@ -11593,11 +11615,11 @@ def butlovchi_shortage(cur, rows):
 
 
 def butlovchi_block_text(guruh_id, short):
-    lines = [f"⛔ №{guruh_id} ni chiqarib bo'lmaydi — butlovchi yetmaydi:"]
+    lines = [f"⛔ №{guruh_id} ni chiqarib bo'lmaydi — furnitura yetmaydi:"]
     for n, k, b in short:
         lines.append(f"• {n}: kerak {k}, omborda {b}")
     lines.append("\nAgar kelgan bo'lsa, avval kirim qiling, keyin qayta bosing:")
-    lines += [f"/butkirim {n} {k - b}" for n, k, b in short]
+    lines.append("🔩 Furnituralar tugmasi → ➕ Keldi")
     return "\n".join(lines)
 
 
@@ -11615,6 +11637,7 @@ def butlovchi_consume(cur, guruh_id, rows, user_name):
         bor = stock[nomi]
         olindi = min(k, max(bor, 0))
         cur.execute("UPDATE butlovchi SET soni = ? WHERE nomi = ?", (bor - olindi, nomi))
+        fur_check_alert(cur, nomi, bor, bor - olindi)
         cur.execute(
             "INSERT INTO butlovchi_harakat (nomi, soni, turi, guruh_id, user_name, created_at) "
             "VALUES (?, ?, 'sarf', ?, ?, ?)",
@@ -11676,13 +11699,11 @@ def butlovchi_nazorat_lines(cur):
     if not stock:
         return []
     need = butlovchi_pending_need(cur)
-    out = []
+    out = ["   " + l for l in fur_low_lines(cur)]
     for n, b in sorted(stock.items()):
         k = need.get(n, 0)
         if b < k:
-            out.append(f"   {n}: bor {b}, buyurtmalarga {k} kerak (yetmaydi {k - b})")
-        elif b == 0:
-            out.append(f"   {n}: tugagan (0)")
+            out.append(f"   {n}: buyurtmalarga {k} kerak, bor {b} — {k - b} ta yetmaydi")
     return out
 
 
@@ -11707,7 +11728,7 @@ async def butkirim(update: Update, context: ContextTypes.DEFAULT_TYPE):
         names = sorted(butlovchi_known_names(conn.cursor()))
         conn.close()
         await update.message.reply_text(
-            "🛏 Butlovchi kirim.\nFoydalanish: /butkirim <nomi> <soni>\nMisol: /butkirim karkas 90 10\n\n"
+            "🔩 Furnitura kirim.\nFoydalanish: /butkirim <nomi> <soni>\nMisol: /butkirim karkas 90 10\n\n"
             "Bir nechtasini birdan:\n/butkirim\npoddon 90 10\nkarkas 90 10\nmexanizm 10\n\n"
             "Nomlar: " + (", ".join(names) or "yo'q")
         )
@@ -11726,7 +11747,7 @@ async def butkirim(update: Update, context: ContextTypes.DEFAULT_TYPE):
             continue
         nomi, soni = p
         if nomi not in known:
-            bad.append(f"❓ '{nomi}' degan butlovchi yo'q.")
+            bad.append(f"❓ '{nomi}' degan furnitura yo'q.")
             continue
         cur.execute(
             "INSERT INTO butlovchi (nomi, soni) VALUES (?, ?) "
@@ -11744,7 +11765,7 @@ async def butkirim(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn.close()
     msg = []
     if out:
-        msg += ["📥 Butlovchi kirim qilindi:"] + out
+        msg += ["📥 Furnitura kirim qilindi:"] + out
     if bad:
         msg += [""] + bad + ["Bor nomlar: " + ", ".join(sorted(known))]
     await update.message.reply_text("\n".join(msg))
@@ -11757,7 +11778,7 @@ async def buttuzatish(update: Update, context: ContextTypes.DEFAULT_TYPE):
     p = _but_parse_line(" ".join(context.args or []))
     if p is None or p[1] < 0:
         await update.message.reply_text(
-            "Butlovchi sonini aniq qilib qo'yadi (sanoqdan keyin).\n"
+            "Furnitura sonini aniq qilib qo'yadi (sanoqdan keyin).\n"
             "Foydalanish: /buttuzatish <nomi> <haqiqiy soni>\nMisol: /buttuzatish karkas 90 7"
         )
         return
@@ -11766,7 +11787,7 @@ async def buttuzatish(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cur = conn.cursor()
     if nomi not in butlovchi_known_names(cur):
         conn.close()
-        await update.message.reply_text(f"'{nomi}' degan butlovchi yo'q.")
+        await update.message.reply_text(f"'{nomi}' degan furnitura yo'q.")
         return
     old = butlovchi_stock(cur).get(nomi, 0)
     cur.execute(
@@ -11794,13 +11815,13 @@ async def butqoida(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not args:
         rules = butlovchi_rules(cur)
         conn.close()
-        lines = ["🛏 Qaysi mahsulotga qanday butlovchi ketadi:"]
+        lines = ["🔩 Qaysi mahsulotga qanday furnitura ketadi:"]
         for (model, item), per in sorted(rules.items()):
             who = f"{model} {item}" if model else f"{item} (hamma modellar)"
             lines.append(f"• {who}: " + ", ".join(f"{n} {m}" for n, m in sorted(per.items())))
         lines += [
             "",
-            "Qo'shish/o'zgartirish: /butqoida <detal> <butlovchi nomi> <soni>",
+            "Qo'shish/o'zgartirish: /butqoida <detal> <furnitura nomi> <soni>",
             "Misol: /butqoida shkaf truba 1",
             "Faqat bitta model uchun: /butqoida laura/shkaf truba 2",
             "O'chirish: /butqoida shkaf truba 0",
@@ -11864,7 +11885,7 @@ async def butqoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tayyor = dict(cur.fetchall())
     conn.close()
 
-    lines = ["🛏 Butlovchilar qoldig'i:"]
+    lines = ["🔩 Furnituralar qoldig'i:"]
     for n in names:
         if n not in stock:
             lines.append(f"• {n}: hali kirim qilinmagan (nazorat yo'q)")
@@ -11894,7 +11915,7 @@ async def butqoldiq(update: Update, context: ContextTypes.DEFAULT_TYPE):
         have = tayyor.get(item, 0)
         untracked = sorted(n for n, m in per.items() if m and n not in stock)
         cap_lines.append(
-            f"• {item}: omborda {have} ta, butlovchi {limit} tasiga yetadi"
+            f"• {item}: omborda {have} ta, furnitura {limit} tasiga yetadi"
             + (f" (kam: {bottleneck})" if limit < have else "")
             + (f"\n   ({', '.join(untracked)} hali kirim qilinmagan — hisobga olinmadi)" if untracked else "")
         )
@@ -11925,13 +11946,325 @@ async def buttarix(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Hali harakat yo'q.")
         return
     icon = {"kirim": "📥 +", "sarf": "📤 -", "qaytdi": "↩️ +", "tuzatish": "✏️ "}
-    lines = ["🛏 Butlovchi harakati (oxirgi 25):"]
+    lines = ["🔩 Furnitura harakati (oxirgi 25):"]
     for n, s, t, g, u, ca in rows:
         sign = icon.get(t, t)
         if t == "tuzatish" and s > 0:
             sign += "+"
         lines.append(f"{ca[:16].replace('T', ' ')} {sign}{s} {n}" + (f" (№{g})" if g else "") + (f" — {u}" if u else ""))
     await update.message.reply_text("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# 🔩 FURNITURALAR menyusi (ega va ruxsat berilgan ishchilar, standart: Nodir)
+# ---------------------------------------------------------------------------
+
+FUR_ITEM_LABEL = {"krovat": "🛏 Krovat", "krovat110": "🛏 Krovat 110", "shkaf": "🚪 Shkaf",
+                  "shkaf4eshik": "🚪 Shkaf 4 eshik", "kamod": "🗄 Kamod", "parta": "📚 Parta", "tumba": "🗃 Tumba"}
+FUR_ALERTS = []  # (matn) - har daqiqada egaga va ruxsatli ishchilarga yuboriladi
+
+
+def fur_allowed_names():
+    try:
+        return [n.lower() for n in json.loads(get_setting("furnitura_ruxsat") or '["nodir"]')]
+    except Exception:
+        return ["nodir"]
+
+
+def can_furnitura(update) -> bool:
+    if is_owner(update):
+        return True
+    w = get_linked_worker(update)
+    return bool(w) and w.lower() in fur_allowed_names()
+
+
+def fur_recipient_ids():
+    ids = [OWNER_ID] if OWNER_ID else []
+    names = fur_allowed_names()
+    if names:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT telegram_id FROM worker_accounts WHERE LOWER(worker_name) IN ({','.join('?' for _ in names)})",
+            names,
+        )
+        ids += [r[0] for r in cur.fetchall() if r[0] != OWNER_ID]
+        conn.close()
+    return ids
+
+
+def fur_min(cur, nomi):
+    cur.execute("SELECT min_soni FROM butlovchi WHERE nomi = ?", (nomi,))
+    r = cur.fetchone()
+    return r[0] if r and r[0] is not None else 10
+
+
+def fur_low_lines(cur):
+    cur.execute("SELECT nomi, soni, COALESCE(min_soni, 10) FROM butlovchi ORDER BY nomi")
+    out = []
+    for n, s, m in cur.fetchall():
+        if s <= 0:
+            out.append(f"• {n}: TUGADI (0)")
+        elif s <= m:
+            out.append(f"• {n}: {s} ta qoldi (chegara {m})")
+    return out
+
+
+def fur_check_alert(cur, nomi, old, new):
+    """Sarfdan keyin chegaraga yetgan/undan pastga tushgan bo'lsa ogohlantirish navbatga qo'yiladi."""
+    m = fur_min(cur, nomi)
+    if new < old and new <= m:
+        if new <= 0:
+            FUR_ALERTS.append(f"⛔ Furnitura tugadi: {nomi} — 0 ta. Kirim qilish kerak!")
+        elif new == m:
+            FUR_ALERTS.append(f"⚠️ Furnitura: {nomi} — {new} ta qoldi. Kirim qilish kerak.")
+        else:
+            FUR_ALERTS.append(f"⚠️ Furnitura kam qoldi: {nomi} — {new} ta (chegara {m}). Kirim qilish kerak.")
+
+
+async def job_fur_alert_flush(context):
+    if not FUR_ALERTS:
+        return
+    text = "\n".join(dict.fromkeys(FUR_ALERTS))
+    FUR_ALERTS.clear()
+    for cid in fur_recipient_ids():
+        try:
+            await context.bot.send_message(cid, text + "\n\n🔩 Furnituralar tugmasidan kirim qilasiz.")
+        except Exception as e:
+            logger.warning("furnitura ogohlantirish yuborilmadi %s: %s", cid, e)
+
+
+async def job_fur_eslatma(context):
+    """Har kuni ertalab: kam qolgan furnituralar (kirim qilinmaguncha)."""
+    conn = get_conn()
+    low = fur_low_lines(conn.cursor())
+    conn.close()
+    if not low:
+        return
+    for cid in fur_recipient_ids():
+        try:
+            await context.bot.send_message(
+                cid, "🔩 Kam qolgan furnituralar:\n" + "\n".join(low) + "\n\nKelgan bo'lsa: 🔩 Furnituralar → ➕ Keldi"
+            )
+        except Exception as e:
+            logger.warning("furnitura eslatma yuborilmadi %s: %s", cid, e)
+
+
+def fur_items(cur):
+    """Furniturasi bor detallar (umumiy qoidalar bo'yicha)."""
+    cur.execute("SELECT DISTINCT item FROM butlovchi_qoida WHERE model = '' ORDER BY item")
+    order = list(FUR_ITEM_LABEL)
+    return sorted((r[0] for r in cur.fetchall()), key=lambda i: (order.index(i) if i in order else 99, i))
+
+
+def fur_home_view():
+    conn = get_conn()
+    cur = conn.cursor()
+    items = fur_items(cur)
+    low = fur_low_lines(cur)
+    conn.close()
+    rows = [[InlineKeyboardButton(f"{FUR_ITEM_LABEL.get(i, i)} uchun", callback_data=f"fur:g:{i}")] for i in items]
+    rows.append([InlineKeyboardButton("📊 Hammasining qoldig'i", callback_data="fur:all")])
+    rows.append([InlineKeyboardButton("➕ Yangi furnitura qo'shish", callback_data="fur:new")])
+    text = "🔩 Furnituralar — qaysi mahsulot uchun?"
+    if low:
+        text += "\n\n⚠️ Kam qolgan:\n" + "\n".join(low)
+    return text, InlineKeyboardMarkup(rows)
+
+
+def fur_group_view(item):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT butlovchi, miqdor FROM butlovchi_qoida WHERE model = '' AND item = ? ORDER BY butlovchi", (item,))
+    per = cur.fetchall()
+    cur.execute("SELECT nomi, soni, COALESCE(min_soni, 10) FROM butlovchi")
+    st = {n: (s, m) for n, s, m in cur.fetchall()}
+    conn.close()
+    rows = []
+    for n, m in per:
+        if n in st:
+            s, mn = st[n]
+            mark = " ⛔" if s <= 0 else (" ⚠️" if s <= mn else "")
+            label = f"{n} — {s} ta{mark}"
+        else:
+            label = f"{n} — kiritilmagan"
+        rows.append([InlineKeyboardButton(label, callback_data=f"fur:n:{item}:{n}"[:64])])
+    rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="fur:home")])
+    text = f"{FUR_ITEM_LABEL.get(item, item)} uchun furnituralar (1 donasiga):\n" + "\n".join(
+        f"• {n} — {m} ta" for n, m in per
+    ) + "\n\nSonini o'zgartirish uchun bosing."
+    return text, InlineKeyboardMarkup(rows)
+
+
+def fur_name_view(item, nomi):
+    conn = get_conn()
+    cur = conn.cursor()
+    st = butlovchi_stock(cur)
+    mn = fur_min(cur, nomi)
+    conn.close()
+    holat = f"hozir {st[nomi]} ta" if nomi in st else "hali kiritilmagan"
+    rows = [
+        [InlineKeyboardButton("➕ Keldi (qo'shish)", callback_data=f"fur:k:{item}:{nomi}"[:64])],
+        [InlineKeyboardButton("✏️ Sanadim (aniq son)", callback_data=f"fur:s:{item}:{nomi}"[:64])],
+        [InlineKeyboardButton(f"⚙️ Ogohlantirish chegarasi: {mn}", callback_data=f"fur:m:{item}:{nomi}"[:64])],
+        [InlineKeyboardButton("⬅️ Orqaga", callback_data=f"fur:g:{item}")],
+    ]
+    return f"🔩 {nomi} — {holat}", InlineKeyboardMarkup(rows)
+
+
+async def furnitura_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not can_furnitura(update):
+        await deny_access(update)
+        return
+    context.user_data["awaiting"] = None
+    text, kb = fur_home_view()
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def fur_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not can_furnitura(update):
+        await query.answer("Bu sizga ruxsat etilmagan.", show_alert=True)
+        return
+    await query.answer()
+    parts = query.data.split(":", 3)
+    action = parts[1]
+    if action == "home":
+        context.user_data["awaiting"] = None
+        text, kb = fur_home_view()
+        await query.edit_message_text(text, reply_markup=kb)
+        return
+    if action == "all":
+        conn = get_conn()
+        cur = conn.cursor()
+        st = butlovchi_stock(cur)
+        need = butlovchi_pending_need(cur)
+        cur.execute("SELECT nomi, COALESCE(min_soni, 10) FROM butlovchi")
+        mins = dict(cur.fetchall())
+        names = sorted(butlovchi_known_names(cur))
+        conn.close()
+        lines = ["📊 Furnituralar qoldig'i:"]
+        for n in names:
+            if n not in st:
+                lines.append(f"• {n}: kiritilmagan")
+                continue
+            s = st[n]
+            mark = " ⛔" if s <= 0 else (" ⚠️" if s <= mins.get(n, 10) else "")
+            row = f"• {n}: {s} ta{mark}"
+            if need.get(n):
+                row += f" (buyurtmalarga {need[n]} kerak)"
+            lines.append(row)
+        lines.append("\nBatafsil statistika: /butqoldiq")
+        await query.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("⬅️ Orqaga", callback_data="fur:home")]]))
+        return
+    if action == "g":
+        context.user_data["awaiting"] = None
+        text, kb = fur_group_view(parts[2])
+        await query.edit_message_text(text, reply_markup=kb)
+        return
+    if action == "n":
+        context.user_data["awaiting"] = None
+        text, kb = fur_name_view(parts[2], parts[3])
+        await query.edit_message_text(text, reply_markup=kb)
+        return
+    if action in ("k", "s", "m"):
+        item, nomi = parts[2], parts[3]
+        context.user_data["awaiting"] = {"k": "fur_kirim", "s": "fur_sanoq", "m": "fur_min"}[action]
+        context.user_data["fur_item"] = item
+        context.user_data["fur_nomi"] = nomi
+        savol = {
+            "k": f"➕ {nomi} — nechta keldi? Sonini yozing (masalan 10).",
+            "s": f"✏️ {nomi} — omborda hozir aniq nechta bor? Sonini yozing.",
+            "m": f"⚙️ {nomi} — nechta qolganda ogohlantirsin? Sonini yozing (masalan 10).",
+        }[action]
+        await query.edit_message_text(savol)
+        return
+    if action == "new":
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT DISTINCT item FROM products")
+        items = {r[0] for r in cur.fetchall()}
+        conn.close()
+        order = [i for i in FUR_ITEM_LABEL if i in items] + sorted(i for i in items if i not in FUR_ITEM_LABEL and " " not in i)
+        rows, row = [], []
+        for i in order:
+            row.append(InlineKeyboardButton(FUR_ITEM_LABEL.get(i, i), callback_data=f"fur:ni:{i}"))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="fur:home")])
+        await query.edit_message_text("➕ Yangi furnitura — qaysi mahsulot uchun?", reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if action == "ni":
+        context.user_data["awaiting"] = "fur_newname"
+        context.user_data["fur_item"] = parts[2]
+        await query.edit_message_text(
+            f"➕ {FUR_ITEM_LABEL.get(parts[2], parts[2])} uchun furnitura nomini yozing.\nMasalan: truba, oyna, ruchka"
+        )
+        return
+
+
+async def fur_text(update, context, awaiting, text):
+    item = context.user_data.get("fur_item")
+    nomi = context.user_data.get("fur_nomi")
+    t = text.strip()
+    if awaiting == "fur_newname":
+        nm = but_norm(t)
+        if not nm or len(nm) > 30 or ":" in nm:
+            await update.message.reply_text("Nomni qisqa yozing (masalan: truba).")
+            return
+        context.user_data["fur_nomi"] = nm
+        context.user_data["awaiting"] = "fur_newqty"
+        await update.message.reply_text(f"🔩 {nm} — bitta {item}ga nechta ketadi? Sonini yozing (masalan 1).")
+        return
+    if not t.isdigit():
+        await update.message.reply_text("Faqat son yozing, masalan 10.")
+        return
+    n = int(t)
+    conn = get_conn()
+    cur = conn.cursor()
+    user = update.effective_user
+    uname = user.full_name if user else ""
+    now = datetime.now(TASHKENT_TZ).isoformat(timespec="seconds")
+    if awaiting == "fur_newqty":
+        if n <= 0:
+            conn.close()
+            await update.message.reply_text("Kamida 1 yozing.")
+            return
+        cur.execute(
+            "INSERT INTO butlovchi_qoida (model, item, butlovchi, miqdor) VALUES ('', ?, ?, ?) "
+            "ON CONFLICT(model, item, butlovchi) DO UPDATE SET miqdor = excluded.miqdor",
+            (item, nomi, n),
+        )
+        msg = (f"✅ {FUR_ITEM_LABEL.get(item, item)} uchun yangi furnitura: {nomi} — {n} ta.\n"
+               "Endi omborda nechta borligini kiriting (✏️ Sanadim).")
+    elif awaiting == "fur_min":
+        cur.execute(
+            "INSERT INTO butlovchi (nomi, soni, min_soni) VALUES (?, 0, ?) "
+            "ON CONFLICT(nomi) DO UPDATE SET min_soni = excluded.min_soni",
+            (nomi, n),
+        )
+        msg = f"⚙️ {nomi}: {n} ta qolganda ogohlantiradi."
+    else:
+        old = butlovchi_stock(cur).get(nomi, 0)
+        new = old + n if awaiting == "fur_kirim" else n
+        cur.execute(
+            "INSERT INTO butlovchi (nomi, soni) VALUES (?, ?) ON CONFLICT(nomi) DO UPDATE SET soni = excluded.soni",
+            (nomi, new),
+        )
+        cur.execute(
+            "INSERT INTO butlovchi_harakat (nomi, soni, turi, guruh_id, user_name, created_at) VALUES (?, ?, ?, NULL, ?, ?)",
+            (nomi, n if awaiting == "fur_kirim" else new - old, "kirim" if awaiting == "fur_kirim" else "tuzatish", uname, now),
+        )
+        msg = (f"✅ {nomi}: {old} + {n} = {new} ta." if awaiting == "fur_kirim" else f"✅ {nomi}: {old} → {new} ta.")
+    conn.commit()
+    conn.close()
+    context.user_data["awaiting"] = None
+    gtext, kb = fur_group_view(item)
+    await update.message.reply_text(msg + "\n\n" + gtext, reply_markup=kb)
 
 
 def chiqdi_group_core(guruh_id: int, user) -> str:
@@ -11990,7 +12323,7 @@ def chiqdi_group_core(guruh_id: int, user) -> str:
     return (
         f"📦 {order_label(guruh_id, tr[0] if tr else None)} ombordan chiqdi ({user_name}).\n"
         "Zaxiradan ayrildi:\n" + "\n".join(lines_out)
-        + ("\n🛏 Butlovchi:\n" + "\n".join(but_lines) if but_lines else "")
+        + ("\n🔩 Furnitura:\n" + "\n".join(but_lines) if but_lines else "")
         + "\n\n🚚 Endi 'yo'lda'. O'rnatilgach ustanovchi '✅ topshirildi' ni bosadi - "
         "ombordan qayta ayrilmaydi, faqat ishchi puli va to'lov yoziladi."
     )
@@ -12390,7 +12723,7 @@ def qaytdi_group_core(guruh_id: int, user) -> str:
     if spinka_back:
         lines.append("🔨 Spinkali son qaytarildi: " + ", ".join(f"{m} {i} +{a}" for m, i, a in spinka_back))
     if but_back:
-        lines.append("🛏 Butlovchi qaytdi: " + ", ".join(but_back))
+        lines.append("🔩 Furnitura qaytdi: " + ", ".join(but_back))
     return "\n".join(lines)
 
 
@@ -13404,7 +13737,7 @@ async def bajarildi_group_core(guruh_id: int, user, worker: str = None) -> str:
     lines = [f"✅ №{guruh_id} buyurtma bajarildi deb belgilandi.", "Zaxiradan chiqarildi:"]
     lines.extend(all_result_lines)
     if but_lines:
-        lines.append("🛏 Butlovchi:")
+        lines.append("🔩 Furnitura:")
         lines.extend(but_lines)
     if used_xom:
         lines.append(
@@ -14761,6 +15094,8 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['oyna']}$"), oyna_button))
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['tayyor_modellar']}$"), tayyor_modellar))
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['ishchilar']}$"), ishchilar_button))
+    app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['furnitura']}$"), furnitura_button))
+    app.add_handler(CallbackQueryHandler(fur_callback, pattern=r"^fur:"))
     app.add_handler(MessageHandler(filters.Regex(f"^{MENU_BUTTONS['mijoz_puli']}$"), mijoz_puli_button))
     app.add_handler(CallbackQueryHandler(wk_callback, pattern=r"^wk:"))
     app.add_handler(MessageHandler(filters.Regex(f"^{FINISH_BUTTON}$"), tayyor_button))
@@ -14785,10 +15120,15 @@ def main():
     app.add_handler(CommandHandler("xomkirim", xomkirim))
     app.add_handler(CommandHandler("xomqoldiq", xomqoldiq))
     app.add_handler(CommandHandler("butkirim", butkirim))
+    app.add_handler(CommandHandler("furkirim", butkirim))
     app.add_handler(CommandHandler("butqoldiq", butqoldiq))
+    app.add_handler(CommandHandler("furqoldiq", butqoldiq))
     app.add_handler(CommandHandler("buttuzatish", buttuzatish))
+    app.add_handler(CommandHandler("furtuzatish", buttuzatish))
     app.add_handler(CommandHandler("butqoida", butqoida))
+    app.add_handler(CommandHandler("furqoida", butqoida))
     app.add_handler(CommandHandler("buttarix", buttarix))
+    app.add_handler(CommandHandler("furtarix", buttarix))
     app.add_handler(CommandHandler("xomtarkibi", xomtarkibi))
     app.add_handler(CommandHandler("xommodeltarkibi", xommodeltarkibi))
     app.add_handler(CommandHandler("xomtarkibiochirish", xomtarkibiochirish))
@@ -14955,6 +15295,11 @@ def main():
         # Har kuni 21:00 da bazaning zaxira nusxasini egaga yuboradi.
         app.job_queue.run_daily(
             job_kunlik_zaxira, time=time(hour=21, minute=0, tzinfo=TASHKENT_TZ)
+        )
+        # Furnitura: chegaraga yetganda darhol (har daqiqada tekshiradi) va har kuni 8:35 da eslatma.
+        app.job_queue.run_repeating(job_fur_alert_flush, interval=60, first=60)
+        app.job_queue.run_daily(
+            job_fur_eslatma, time=time(hour=8, minute=35, tzinfo=TASHKENT_TZ)
         )
     else:
         logger.warning(
